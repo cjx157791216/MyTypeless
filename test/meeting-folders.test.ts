@@ -12,6 +12,7 @@ import {
   deleteFolder,
   deleteMeeting,
   ensureFolderSchema,
+  ensureVoiceprintSchema,
   getMeetingRow,
   initMeetingStore,
   listFolders,
@@ -80,6 +81,7 @@ function setup(): DatabaseSync {
   `)
   const conn = adapt(d)
   ensureFolderSchema(conn)
+  ensureVoiceprintSchema(conn)
   initMeetingStore(conn)
   return d
 }

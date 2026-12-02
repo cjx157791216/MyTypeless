@@ -3,7 +3,7 @@ import { join } from 'path'
 import { existsSync, readFileSync, mkdirSync } from 'fs'
 import Database from 'better-sqlite3'
 import type { HistoryRecord, HistoryStats, StyleSample } from '../shared/types'
-import { ensureFolderSchema } from './meeting/store'
+import { ensureFolderSchema, ensureVoiceprintSchema } from './meeting/store'
 
 /**
  * M2 历史与词典存储：better-sqlite3（原创 schema）
@@ -129,6 +129,7 @@ function open(): Database.Database {
   `)
   migrateColumns()
   ensureFolderSchema(db!) // 会议文件夹与回收站（D-050）：新表与 meetings 补列，幂等
+  ensureVoiceprintSchema(db!) // 声纹多原型（D-053）：voiceprints 补 prototypes 列，幂等
   migrateLegacyJsonl()
   return db
 }

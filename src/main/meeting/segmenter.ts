@@ -318,6 +318,46 @@ export function planFeed(fed: number, r: { at: number; pcm: Int16Array } | null,
   return steps
 }
 
+/**
+ * 裁剪句首句尾静音留白（D-053）：分句为了不吃字会多留 PRE_PAD（200ms）+ POST_PAD（300ms），
+ * 抽声纹前去掉首尾低于峰值 RMS 12% 的安静帧，减少房间底噪对短句声纹的污染；保证保留不少于 minSamples。
+ */
+export function trimSilenceRange(pcm: Int16Array, startSample: number, endSample: number, minSamples = Math.round(SAMPLE_RATE * 0.8)): Part {
+  const len = Math.min(pcm.length, endSample - startSample)
+  const frame = SAMPLE_RATE / 50 // 20ms
+  if (len <= minSamples + frame * 2) return { start: startSample, end: endSample }
+  const nFrames = Math.floor(len / frame)
+  const rms = new Float32Array(nFrames)
+  let peak = 0
+  for (let f = 0; f < nFrames; f++) {
+    let sum = 0
+    const base = f * frame
+    for (let i = 0; i < frame; i++) {
+      const x = pcm[base + i]
+      sum += x * x
+    }
+    const r = Math.sqrt(sum / frame)
+    rms[f] = r
+    if (r > peak) peak = r
+  }
+  if (peak < 100) return { start: startSample, end: endSample }
+  const thr = Math.max(80, peak * 0.12)
+  let first = 0
+  while (first < nFrames && rms[first] < thr) first++
+  let last = nFrames - 1
+  while (last > first && rms[last] < thr) last--
+  if (first >= last) return { start: startSample, end: endSample }
+  let from = startSample + Math.max(0, first - 1) * frame
+  let to = Math.min(endSample, startSample + (last + 2) * frame)
+  if (to - from < minSamples) {
+    const mid = Math.round((from + to) / 2)
+    from = Math.max(startSample, mid - Math.floor(minSamples / 2))
+    to = Math.min(endSample, from + minSamples)
+    from = Math.max(startSample, to - minSamples)
+  }
+  return { start: from, end: to }
+}
+
 /** 两路录音（麦克风 + 应用声音，D-033）允许落后会议时间线的样本数：超过才补静音 */
 export const ALIGN_TOLERANCE = SAMPLE_RATE / 4
 
