@@ -501,11 +501,38 @@ export function relabelSpeakers(meetingId: string): void {
   })()
 }
 
-/** 删掉没有句子的说话人（重新归类、合并之后） */
+/** 删掉没有句子的说话人（重新归类、合并、删减转写之后） */
 export function pruneSpeakers(meetingId: string): void {
   db()
     .prepare(`DELETE FROM meeting_speakers WHERE meeting_id = ? AND NOT EXISTS (SELECT 1 FROM meeting_segments g WHERE g.speaker_id = meeting_speakers.id)`)
     .run(meetingId)
+}
+
+/**
+ * 彻底删除指定转写句子及其逐句声纹（D-054），并自动清理不再有发言的说话人（其余说话人编号不变）。
+ * 仅允许进行中（recording / paused）与已完成（done）且不在回收站的会议；返回实际删除的句数。
+ */
+export function deleteSegments(meetingId: string, segmentIds: number[]): number {
+  const ids = [...new Set(segmentIds.filter((n) => Number.isInteger(n) && n > 0))]
+  if (!ids.length) return 0
+  const row = getMeetingRow(meetingId)
+  if (!row || row.deleted_at !== null) return 0
+  if (row.status === 'processing' || row.status === 'interrupted') return 0
+  const d = db()
+  const CHUNK = 500
+  let deleted = 0
+  d.transaction(() => {
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const batch = ids.slice(i, i + CHUNK)
+      const placeholders = batch.map(() => '?').join(', ')
+      const info = d
+        .prepare(`DELETE FROM meeting_segments WHERE meeting_id = ? AND id IN (${placeholders})`)
+        .run(meetingId, ...batch)
+      deleted += Number(info.changes)
+    }
+    if (deleted > 0) pruneSpeakers(meetingId)
+  })()
+  return deleted
 }
 
 // —— 声纹库（D-016）——

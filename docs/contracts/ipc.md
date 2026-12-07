@@ -43,6 +43,7 @@
 | `meetingSetTitle` | `meeting.setTitle(id, title)` | 改会议主题 |
 | `meetingRenameSpeaker` | `meeting.renameSpeaker(id, speakerId, name, remember)` | 改名；`remember` 时保存/更新声纹（D-016）→ `{ remembered }`（没有声音特征时为 false） |
 | `meetingAssignSegment` | `meeting.assignSegment(id, segmentId, speakerId \| 'new')` | 把一句话改归某人或新说话人（标记为手动，整理时不再改动） |
+| `meetingDeleteSegments` | `meeting.deleteSegments(id, segmentIds)` | 彻底删除指定转写句子及其逐句声纹，自动清理无发言的说话人（会中同步清理内存声纹与在线归类器）；整理中或待整理时拒绝 → `{ ok, deleted, error? }`（D-054） |
 | `meetingMergeSpeakers` | `meeting.mergeSpeakers(id, from, into)` | 合并两个说话人 |
 | `meetingSaveMinutes` / `meetingRegenerate` | `meeting.saveMinutes(id, md)` / `meeting.regenerate(id)` | 保存编辑后的纪要 / 重新生成 → `{ ok, error? }` |
 | `meetingSetExpected` | `meeting.setExpected(id, n, track?)` | 改某一路（`track` 0 = 现场 / 麦克风，默认；1 = 线上 / 应用声音）的人数（1～10，或 `AUTO_SPEAKERS` = 0 按声音判断）并立即按新人数重新区分这一路的说话人，同时记为下次开会的默认人数 → `{ ok, error? }`（较早没有逐句声纹的会议返回 false）（D-020、D-021、D-033、D-042） |

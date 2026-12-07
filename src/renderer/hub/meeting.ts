@@ -1,5 +1,6 @@
 import { AUTO_SPEAKERS, type AudioApp, type MeetingDetail, type MeetingFolder, type MeetingLive, type MeetingSegment, type MeetingSource, type MeetingSpeaker, type MeetingSummary, type MeetingTrack } from '../../shared/types'
 import { renderMarkdown } from '../../shared/markdown'
+import { createTrimSelection, pruneTrimSelection, toggleSegmentSelection, toggleTurnSelection } from '../../shared/transcript-selection'
 import { $, api, escapeHtml, fmtClock, fmtDate, fmtDuration, fmtTime, hidePopover, showPopover, showPopoverContent, speakerColor, toast, type PopoverItem } from './util'
 
 // 会议页（D-015）：会议列表 / 开始会议 / 会议详情（实时转写、说话人纠正、纪要）
@@ -14,6 +15,8 @@ let detail: MeetingDetail | null = null
 let tab: Tab = 'transcript'
 let tabChosen = false
 let editing = false
+let trimMode = false
+let trimSelection = createTrimSelection()
 let navigate: (hash: string) => void = () => {}
 let reloadTimer: number | null = null
 
@@ -60,6 +63,7 @@ export async function showMeetingPage(id?: string): Promise<void> {
   if (id !== currentId) {
     tabChosen = false
     editing = false
+    exitTrimMode()
     $('meeting-detail-scroll').scrollTop = 0
   }
   currentId = id ?? null
@@ -743,13 +747,73 @@ function speakerName(id: number | null): string {
   return detail?.speakerList.find((s) => s.id === id)?.displayName ?? '未区分'
 }
 
+function canTrim(d: MeetingDetail): boolean {
+  const processingHere = live.state === 'processing' && live.meetingId === d.id
+  return !processingHere && d.status !== 'processing' && d.status !== 'interrupted'
+}
+
+function exitTrimMode(): void {
+  trimMode = false
+  trimSelection = createTrimSelection()
+}
+
+async function deleteSegmentsFlow(ids: number[], fromBatch: boolean): Promise<void> {
+  const d = detail
+  if (!d || !ids.length) return
+  if (!canTrim(d)) {
+    toast('会议整理中或待整理，暂不能删减转写')
+    return
+  }
+  const n = ids.length
+  const audioNote = d.savedAudioPath ? '\n\n已保存到文件夹的录音文件不会修改。' : ''
+  const msg =
+    n === 1
+      ? `彻底删除这句话？删除后无法恢复。${audioNote}`
+      : n >= d.segments.length
+        ? `确定彻底删除所选的全部 ${n} 句转写？删除后转写将为空，无法恢复。${audioNote}`
+        : `彻底删除所选的 ${n} 句转写？删除后无法恢复。${audioNote}`
+  if (!confirm(msg)) return
+  const r = await api.meeting.deleteSegments(d.id, ids)
+  if (!r.ok) {
+    toast(r.error ?? '删除失败', 4000)
+    return
+  }
+  if (fromBatch) exitTrimMode()
+  if (r.deleted > 0) {
+    toast(d.minutes ? `已删除 ${r.deleted} 句；如需更新纪要，请在「纪要」页点「重新生成」` : `已删除 ${r.deleted} 句`, d.minutes ? 4000 : 2200)
+    await loadDetail()
+  }
+}
+
 function renderTranscript(): void {
   const box = $('transcript')
   const scroller = $('meeting-detail-scroll')
+  const prevScroll = scroller.scrollTop
   const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80
   box.innerHTML = ''
   const d = detail!
+  const trimmable = canTrim(d) && d.segments.length > 0
+  if (trimMode && !trimmable) exitTrimMode()
+  const orderedIds = d.segments.map((s) => s.id)
+  if (trimMode) trimSelection = pruneTrimSelection(trimSelection, orderedIds)
+
+  const head = $('transcript-head')
+  head.classList.toggle('trim-active', trimMode)
+  $('transcript-actions').classList.toggle('hidden', trimMode)
+  $('transcript-trim-actions').classList.toggle('hidden', !trimMode)
   ;($('btn-transcript-export') as HTMLButtonElement).disabled = !d.segments.length
+  ;($('btn-transcript-trim') as HTMLButtonElement).disabled = !trimmable
+  const selCount = trimSelection.selected.size
+  const delBtn = $('btn-trim-delete') as HTMLButtonElement
+  delBtn.disabled = selCount === 0
+  delBtn.textContent = selCount > 0 ? `删除所选 (${selCount})` : '删除所选'
+  $('transcript-hint').textContent = trimMode
+    ? selCount > 0
+      ? `已选 ${selCount} 句（按住 Shift 点击可连续选中区间）`
+      : '点击句子或勾选整段；按住 Shift 点击可连续选中区间'
+    : ''
+  box.classList.toggle('trim-mode', trimMode)
+
   if (!d.segments.length) {
     box.innerHTML = `<div class="empty">${isLiveHere() ? '等待发言…说完一句话后会出现在这里' : '没有转写内容'}</div>`
     return
@@ -763,7 +827,23 @@ function renderTranscript(): void {
   }
   for (const t of turns) {
     const row = document.createElement('div')
-    row.className = 'turn'
+    const turnIds = t.segs.map((s) => s.id)
+    const selectedInTurn = trimMode ? turnIds.filter((id) => trimSelection.selected.has(id)).length : 0
+    row.className = 'turn' + (trimMode && selectedInTurn === turnIds.length ? ' turn-selected' : '')
+    if (trimMode) {
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.className = 'turn-check'
+      cb.checked = selectedInTurn === turnIds.length
+      cb.indeterminate = selectedInTurn > 0 && selectedInTurn < turnIds.length
+      cb.title = '勾选整段（按住 Shift 可连续选区间）'
+      cb.addEventListener('click', (e) => {
+        e.preventDefault()
+        trimSelection = toggleTurnSelection(orderedIds, trimSelection, turnIds, e.shiftKey)
+        renderTranscript()
+      })
+      row.appendChild(cb)
+    }
     const time = document.createElement('span')
     time.className = 't'
     time.textContent = fmtClock(t.segs[0].startMs)
@@ -774,10 +854,18 @@ function renderTranscript(): void {
     line.className = 'line'
     for (const s of t.segs) {
       const span = document.createElement('span')
-      span.className = 'seg'
+      const isSelected = trimMode && trimSelection.selected.has(s.id)
+      span.className = 'seg' + (isSelected ? ' selected' : '')
       span.textContent = s.text
-      span.title = '点击：改为其他说话人'
-      span.addEventListener('click', () => segmentMenu(span, s))
+      span.title = trimMode ? '点击选中或取消（按住 Shift 连选区间）' : trimmable ? '点击：改说话人或删除' : '点击：改为其他说话人'
+      span.addEventListener('click', (e) => {
+        if (trimMode) {
+          trimSelection = toggleSegmentSelection(orderedIds, trimSelection, s.id, e.shiftKey)
+          renderTranscript()
+        } else {
+          segmentMenu(span, s)
+        }
+      })
       line.appendChild(span)
       line.appendChild(document.createTextNode(/[\p{Script=Han}，。！？]$/u.test(s.text) ? '' : ' '))
     }
@@ -785,7 +873,8 @@ function renderTranscript(): void {
     row.append(time, body)
     box.appendChild(row)
   }
-  if (isLiveHere() && tab === 'transcript' && nearBottom) scroller.scrollTop = scroller.scrollHeight
+  if (trimMode) scroller.scrollTop = prevScroll
+  else if (isLiveHere() && tab === 'transcript' && nearBottom) scroller.scrollTop = scroller.scrollHeight
 }
 
 function segmentMenu(anchor: HTMLElement, seg: MeetingSegment): void {
@@ -796,6 +885,9 @@ function segmentMenu(anchor: HTMLElement, seg: MeetingSegment): void {
     items.push({ label: s.displayName, color: colorOf(s), onClick: () => void api.meeting.assignSegment(d.id, seg.id, s.id) })
   }
   items.push('sep', { label: '新的说话人', onClick: () => void api.meeting.assignSegment(d.id, seg.id, 'new') })
+  if (canTrim(d)) {
+    items.push('sep', { label: '删除这句话', danger: true, onClick: () => void deleteSegmentsFlow([seg.id], false) })
+  }
   showPopover(anchor, items)
 }
 
@@ -904,6 +996,7 @@ function markSpeakers(root: HTMLElement, speakers: MeetingSpeaker[]): void {
 }
 
 function selectTab(t: Tab): void {
+  if (t !== 'transcript' && trimMode) exitTrimMode()
   tab = t
   tabChosen = true
   renderDetail()
@@ -980,6 +1073,27 @@ $('btn-meeting-reveal-audio').addEventListener('click', async () => {
 const exportMeeting = (part: 'minutes' | 'transcript') => detail && api.meeting.exportMarkdown(detail.id, part).then((ok) => ok && toast('已导出'))
 $('btn-minutes-export').addEventListener('click', () => void exportMeeting('minutes'))
 $('btn-transcript-export').addEventListener('click', () => void exportMeeting('transcript'))
+$('btn-transcript-trim').addEventListener('click', () => {
+  if (!detail || !canTrim(detail) || !detail.segments.length) return
+  hidePopover()
+  trimMode = true
+  trimSelection = createTrimSelection()
+  renderTranscript()
+})
+$('btn-trim-cancel').addEventListener('click', () => {
+  exitTrimMode()
+  renderTranscript()
+})
+$('btn-trim-delete').addEventListener('click', () => {
+  if (!trimSelection.selected.size) return
+  void deleteSegmentsFlow([...trimSelection.selected], true)
+})
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && trimMode && $('popover').classList.contains('hidden')) {
+    exitTrimMode()
+    renderTranscript()
+  }
+})
 $('btn-meeting-delete').addEventListener('click', async () => {
   if (!detail) return
   const kept = detail.savedAudioPath ? `\n\n保存到文件夹里的录音（${detail.savedAudioPath}）不会删除。` : ''
@@ -1037,6 +1151,7 @@ export function onMeetingLive(next: MeetingLive): void {
   if (currentId && detail) {
     // 会议刚结束：切到纪要页
     if (prev.meetingId === currentId && prev.state !== 'idle' && next.state === 'idle') {
+      exitTrimMode()
       tab = 'minutes'
       tabChosen = true
       void loadDetail()

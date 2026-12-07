@@ -320,7 +320,8 @@ export function planFeed(fed: number, r: { at: number; pcm: Int16Array } | null,
 
 /**
  * 裁剪句首句尾静音留白（D-053）：分句为了不吃字会多留 PRE_PAD（200ms）+ POST_PAD（300ms），
- * 抽声纹前去掉首尾低于峰值 RMS 12% 的安静帧，减少房间底噪对短句声纹的污染；保证保留不少于 minSamples。
+ * 抽声纹前去掉首尾安静帧，减少房间底噪对短句声纹的污染；用帧 RMS 的 90% 分位数代替全局最大值定阈值，
+ * 避免句首/句尾拍桌、敲击等瞬态爆音把正常人声当静音裁掉，并保证保留不少于 minSamples。
  */
 export function trimSilenceRange(pcm: Int16Array, startSample: number, endSample: number, minSamples = Math.round(SAMPLE_RATE * 0.8)): Part {
   const len = Math.min(pcm.length, endSample - startSample)
@@ -328,7 +329,6 @@ export function trimSilenceRange(pcm: Int16Array, startSample: number, endSample
   if (len <= minSamples + frame * 2) return { start: startSample, end: endSample }
   const nFrames = Math.floor(len / frame)
   const rms = new Float32Array(nFrames)
-  let peak = 0
   for (let f = 0; f < nFrames; f++) {
     let sum = 0
     const base = f * frame
@@ -336,16 +336,22 @@ export function trimSilenceRange(pcm: Int16Array, startSample: number, endSample
       const x = pcm[base + i]
       sum += x * x
     }
-    const r = Math.sqrt(sum / frame)
-    rms[f] = r
-    if (r > peak) peak = r
+    rms[f] = Math.sqrt(sum / frame)
   }
-  if (peak < 100) return { start: startSample, end: endSample }
-  const thr = Math.max(80, peak * 0.12)
+  const sorted = Float32Array.from(rms).sort()
+  const refPeak = sorted[Math.floor((nFrames - 1) * 0.9)]
+  if (refPeak < 60) return { start: startSample, end: endSample }
+  const noiseFloor = sorted[Math.floor((nFrames - 1) * 0.1)]
+  const thr = Math.max(40, noiseFloor * 2, refPeak * 0.12)
+  if (thr >= refPeak * 0.7) return { start: startSample, end: endSample }
+  const active = (f: number): boolean => {
+    if (rms[f] < thr) return false
+    return (f > 0 && rms[f - 1] >= thr) || (f + 1 < nFrames && rms[f + 1] >= thr)
+  }
   let first = 0
-  while (first < nFrames && rms[first] < thr) first++
+  while (first < nFrames && !active(first)) first++
   let last = nFrames - 1
-  while (last > first && rms[last] < thr) last--
+  while (last > first && !active(last)) last--
   if (first >= last) return { start: startSample, end: endSample }
   let from = startSample + Math.max(0, first - 1) * frame
   let to = Math.min(endSample, startSample + (last + 2) * frame)

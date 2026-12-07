@@ -98,6 +98,8 @@ export interface MyTypelessBridge {
     setTitle(id: string, title: string): Promise<void>
     renameSpeaker(id: string, speakerId: number, name: string, remember: boolean): Promise<{ remembered: boolean }>
     assignSegment(id: string, segmentId: number, speakerId: number | 'new'): Promise<void>
+    /** 彻底删除指定的转写句子及其逐句声纹（D-054）；整理中或待整理时拒绝 */
+    deleteSegments(id: string, segmentIds: number[]): Promise<{ ok: boolean; deleted: number; error?: string }>
     mergeSpeakers(id: string, from: number, into: number): Promise<void>
     saveMinutes(id: string, markdown: string): Promise<void>
     regenerate(id: string): Promise<{ ok: boolean; error?: string }>

@@ -366,6 +366,7 @@ export const IPC = {
   meetingSetTitle: 'mt:meeting-set-title',
   meetingRenameSpeaker: 'mt:meeting-rename-speaker', // (meetingId, speakerId, name, remember)
   meetingAssignSegment: 'mt:meeting-assign-segment', // (meetingId, segmentId, speakerId)
+  meetingDeleteSegments: 'mt:meeting-delete-segments', // (meetingId, segmentIds) → { ok, deleted, error? }：彻底删除指定转写句子（D-054）
   meetingMergeSpeakers: 'mt:meeting-merge-speakers', // (meetingId, fromId, intoId)
   meetingSaveMinutes: 'mt:meeting-save-minutes',
   meetingRegenerate: 'mt:meeting-regenerate', // 重新生成纪要

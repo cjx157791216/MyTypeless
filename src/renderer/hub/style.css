@@ -324,6 +324,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .tab-panel.active { display: flex; }
 
 .transcript-head { margin-bottom: 10px; }
+.transcript-head.trim-active {
+  position: sticky; top: -16px; z-index: 4;
+  background: var(--bg); padding: 8px 0; margin-top: -8px; border-bottom: 1px solid var(--border);
+}
 .transcript { display: flex; flex-direction: column; gap: 2px; }
 .turn { display: grid; grid-template-columns: 46px 1fr; gap: 12px; padding: 8px 4px; border-radius: 10px; }
 .turn:hover { background: rgba(0, 0, 0, 0.02); }
@@ -332,6 +336,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .turn .line { font-size: 14px; line-height: 1.65; user-select: text; }
 .turn .line .seg { border-radius: 4px; }
 .turn .line .seg:hover { background: var(--accent-soft); cursor: context-menu; }
+.transcript.trim-mode .turn { grid-template-columns: 20px 46px 1fr; }
+.transcript.trim-mode .turn.turn-selected { background: rgba(229, 72, 77, 0.06); }
+.transcript.trim-mode .turn .turn-check { margin-top: 5px; width: 15px; height: 15px; cursor: pointer; accent-color: var(--danger); }
+.transcript.trim-mode .turn .line { user-select: none; }
+.transcript.trim-mode .turn .line .seg { cursor: pointer; padding: 1px 2px; }
+.transcript.trim-mode .turn .line .seg:hover { background: rgba(229, 72, 77, 0.12); }
+.transcript.trim-mode .turn .line .seg.selected { background: rgba(229, 72, 77, 0.18); color: var(--danger); text-decoration: line-through; }
 .speaker-chip {
   align-self: flex-start; display: inline-flex; align-items: center; gap: 6px;
   font-size: 12px; font-weight: 600; padding: 1px 8px 1px 6px; border-radius: 6px; cursor: pointer; border: none; font-family: inherit;
@@ -374,6 +385,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
   font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 6px; cursor: pointer; text-align: left;
 }
 .popover > button:hover, .rename-form > button:hover { background: var(--accent-soft); }
+.popover > button.danger { color: var(--danger); }
+.popover > button.danger:hover { background: rgba(229, 72, 77, 0.12); }
 .popover > button i, .rename-form > button i { width: 8px; height: 8px; border-radius: 50%; }
 .popover .sep { height: 1px; background: var(--border); margin: 4px 0; }
 .popover .label { font-size: 11px; color: var(--muted); padding: 4px 10px 2px; }

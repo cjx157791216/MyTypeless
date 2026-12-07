@@ -52,17 +52,18 @@
 | 一句话（分句） | `UtteranceSegmenter`、`Utterance` | 会议转写与说话人区分的单位：停顿 0.6 秒切句，最长约 20 秒 | D-015 |
 | 说话人 | `MeetingSpeaker`、`meeting_speakers` 表 | 会议中区分出的一个人，默认名「说话人 N」，可改名 | D-015 |
 | 声音特征 | embedding、`centroid` | 声纹模型从一句话算出的向量（不是录音，无法还原声音）；说话人的中心是其各句特征的平均 | D-016 |
-| 声纹 | `Voiceprint`、`voiceprints` 表 | 用户命名并勾选“记住这个声音”后保存的声音特征，用于下次会议自动认出 | D-016 |
+| 声纹 | `Voiceprint`、`voiceprints` 表、`prototypes`、`extractVoiceprint` | 用户命名并勾选“记住这个声音”后保存的声音特征（剔除离群脏句，最多保留 5 个跨信道原型），用于下次会议自动认出 | D-016、D-053 |
 | 重新归类 | `recluster` | 会议结束时用整场声音特征重新判定说话人：合并重复、吸收零散、逐句重归 | D-015 |
 | 句内换人检测 | `turns`、`splitByTurns`、`turnsInUtterance` | 一句话内部找出换人的位置并按人切开（带前 8 秒参考录音）；切开后同一人的相邻段合回（`mergeAdjacentParts`） | D-019 |
 | 中文高精度识别 | `firered2-aed-int8`、`fireredEngine`、`fixAsrCase` | 内置识别的 FireRedASR2 + 标点模型，由 mt-diarize 运行；英文大小写按词典与常见缩写恢复 | D-027 |
 | 声纹模型标识 | `EMBED_MODEL`、`meetings.embed_model`、`voiceprints.model` | 不同声纹模型的向量不可比较；会议与声纹记下所用模型 | D-026 |
 | 会议文件夹 | `MeetingFolder`、`meeting_folders` 表、`folders` API | 用户自建的会议归类（互斥归属，一个会议只在一个文件夹）；未归类的在「未分类」 | D-050 |
 | 回收站 | `meetings.deleted_at`、`meeting.trash/restore` | 软删除的会议存放处：只标记不删数据，可恢复；「彻底删除」才清文字、说话人与临时录音 | D-050 |
+| 删减转写 | `deleteSegments`、`meetingDeleteSegments`、`transcript-selection.ts` | 会中或会后彻底删除会议转写中的无关句子及其逐句声纹（支持单句菜单删除与批量多选 / Shift 区间连选） | D-054 |
 | 按窗口找换人 | `splitByWindows`、`WINDOW_MS` | 已区分出各人后，句内每 0.5 秒取 1.5 秒与各人比较，在归属变化处切开 | D-025 |
 | 边录边降噪 | `denoiser`、`dnfeed`、`MEETING_VAD_DENOISED` | 会议录音用 GTCRN 流式降噪，降噪后的声音只用于分句（识别、声纹用原始录音） | D-024 |
 | 音量归一 | `normalizeLoudness` | 识别前把一句话放大到正常说话的音量（最多 30 dB、不削顶） | D-024 |
-| 声纹匹配分 | `printScore`、`identifySpeakers`、`PRINT_MATCH` | 一组声音的平均声纹与已保存声纹各减去背景声音后的余弦；≥ 0.6 且至少 3 句才认，一个声纹在一场会议只给一个人 | D-022、D-042 |
+| 声纹匹配分 | `printScore`、`voiceprintScore`、`identifySpeakers`、`PRINT_MATCH` | 一组声音的平均声纹与已保存声纹（各原型及主均值）各减去背景声音后的最高余弦；≥ 0.6 且至少 3 句才认，一个声纹在一场会议只给一个人 | D-022、D-042、D-053 |
 | 背景声音 | `SPEAKER_BACKGROUND` | 许多人声纹的平均方向（公开数据集算出，随声纹模型固定），认人前从两边减去，去掉同一麦克风、同一房间给所有人加上的相同成分 | D-042 |
 | 自动认出的名字 | `meeting_speakers.auto_named`、`PRINT_KEEP` | 由声纹库自动标出的名字（用户改过名的不算）；每次整体重新区分后复核，分数低于 0.5 撤掉 | D-042 |
 | 平均相似度（平均链接） | `SAME_SPEAKER`、`regroup` | 一段与某人每段声纹相似度的平均值，“是不是同一个人”统一用它判断（在线归入门槛 0.57）；会议中定期与结束时用它整体重新归类 | D-019、D-021 |

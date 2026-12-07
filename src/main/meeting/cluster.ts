@@ -30,9 +30,9 @@ export const TEMPORAL_SHORT_MS = 2200
 export const TEMPORAL_GAP_MS = 1500
 export const TEMPORAL_BOTH_BONUS = 0.04
 export const TEMPORAL_ONE_BONUS = 0.025
-/** 声纹多原型（D-053）：每人最多存 5 个代表性声纹（自动兼容线下近讲 / 线上压缩等跨信道），高度相似时融合、差异明显时另存原型 */
+/** 声纹多原型（D-053）：每人最多存 5 个代表性声纹（自动兼容线下近讲 / 线上压缩等跨信道），同信道相似时融合、跨信道差异明显时另存原型 */
 export const MAX_PROTOTYPES = 5
-export const PROTOTYPE_MERGE_SIM = 0.88
+export const PROTOTYPE_MERGE_SIM = 0.75
 export const PRIOR_MATCH = 0.68 // 已知声纹库保护小发言量熟人的高置信门槛（防止单人会议误拆）
 export const PRIOR_OTHER_MAX = 0.48
 export { AUTO_SPEAKERS }
@@ -187,6 +187,7 @@ export interface ClusterItem {
 
 export interface KnownPrintPrior {
   id: number
+  vector?: ArrayLike<number>
   prototypes: ArrayLike<number>[]
 }
 
@@ -271,7 +272,7 @@ function mergeCandidates(
   return groups.filter((_, a) => alive[a])
 }
 
-/** 判断某小组是否高置信命中与最像大组不同的已知声纹（D-053：保护只说了 2 句的熟人不被吞并） */
+/** 判断某小组是否高置信命中与最像大组不同的已知声纹（D-053：保护只说了 2～3 句的熟人不被吞并） */
 function protectedByKnownPrint(small: Group, big: Group, knownPrints: KnownPrintPrior[] | undefined): boolean {
   if (!knownPrints?.length || small.n < 2) return false
   const sm = small.mean()
@@ -279,7 +280,7 @@ function protectedByKnownPrint(small: Group, big: Group, knownPrints: KnownPrint
   let bestId = -1
   let bestS = -Infinity
   for (const p of knownPrints) {
-    const s = voiceprintScore(sm, p.prototypes)
+    const s = voiceprintScore(sm, p.prototypes, p.vector)
     if (s > bestS) {
       bestS = s
       bestId = p.id
@@ -287,7 +288,7 @@ function protectedByKnownPrint(small: Group, big: Group, knownPrints: KnownPrint
   }
   if (bestId < 0 || bestS < PRIOR_MATCH) return false
   const hit = knownPrints.find((p) => p.id === bestId)!
-  return voiceprintScore(bm, hit.prototypes) < PRIOR_OTHER_MAX
+  return voiceprintScore(bm, hit.prototypes, hit.vector) < PRIOR_OTHER_MAX
 }
 
 /**
@@ -327,7 +328,14 @@ function weakestPair(
       if (!protectedByKnownPrint(g, big, knownPrints)) return [a, near]
       continue
     }
-    if (g.n < MINOR_SHARE * total && g.n < big.n && link(a, near) > MINOR_RATIO * (cohesion(big) ?? SAME_SPEAKER)) return [a, near]
+    if (
+      g.n < MINOR_SHARE * total &&
+      g.n < big.n &&
+      link(a, near) > MINOR_RATIO * (cohesion(big) ?? SAME_SPEAKER) &&
+      !protectedByKnownPrint(g, big, knownPrints)
+    ) {
+      return [a, near]
+    }
   }
   let worst = 0
   let pair: [number, number] | null = null
@@ -484,7 +492,7 @@ function regroupWith(
     const keepPrior = (ms: number[]) => {
       if (!opts.knownPrints?.length || ms.length < 2) return false
       const g = sumOf(ms)
-      return opts.knownPrints.some((p) => voiceprintScore(g.mean(), p.prototypes) >= PRIOR_MATCH)
+      return opts.knownPrints.some((p) => voiceprintScore(g.mean(), p.prototypes, p.vector) >= PRIOR_MATCH)
     }
     let cand = fine.filter((ms) => ms.length >= MIN_GROUP || tagOf(ms) !== null || (auto && keepPrior(ms)))
     if (k && cand.length < k) cand = [...new Set([...cand, ...fine.slice(0, k)])]
@@ -506,33 +514,18 @@ function regroupWith(
     const timeOrder = hasTimes ? usable.map((_, i) => i).sort((a, b) => usable[a].startMs! - usable[b].startMs!) : []
     const timePos = new Int32Array(n).fill(-1)
     timeOrder.forEach((idx, pos) => (timePos[idx] = pos))
-    // 每段重新归到加权平均最像的主组（迭代 3 次；最后一轮对短句加温和的时间连续性先验）
-    const reassign = (majors: number[][], temporal = false): number[] => {
+    // 每段重新归到加权平均最像的主组（迭代 3 次）
+    const reassign = (majors: number[][]): number[] => {
       const m = majors.length
       let owner = new Array<number>(n).fill(-1)
       majors.forEach((ms, j) => ms.forEach((i) => (owner[i] = j)))
-      const rounds = temporal && hasTimes && m > 1 ? 4 : 3
-      for (let iter = 0; iter < rounds; iter++) {
-        const useTemporal = iter === 3
+      for (let iter = 0; iter < 3; iter++) {
         const sums = majors.map((_, j) => sumOf(owner.map((o, i) => (o === j ? i : -1)).filter((i) => i >= 0)))
         const next = [...owner]
         for (let i = 0; i < n; i++) {
           if (fixed.has(i)) continue
           let best = owner[i]
           let bestSim = -Infinity
-          let prevOwner = -1
-          let nextOwner = -1
-          if (useTemporal && usable[i].durMs < TEMPORAL_SHORT_MS) {
-            const pos = timePos[i]
-            if (pos > 0) {
-              const p = timeOrder[pos - 1]
-              if (usable[i].startMs! - usable[p].endMs! <= TEMPORAL_GAP_MS) prevOwner = owner[p]
-            }
-            if (pos >= 0 && pos + 1 < timeOrder.length) {
-              const q = timeOrder[pos + 1]
-              if (usable[q].startMs! - usable[i].endMs! <= TEMPORAL_GAP_MS) nextOwner = owner[q]
-            }
-          }
           for (let j = 0; j < m; j++) {
             const g = sums[j]
             const self = owner[i] === j
@@ -540,11 +533,7 @@ function regroupWith(
             if (denom <= 1e-9) continue
             const t = tagOf(majors[j])
             if (tag[i] !== null && t !== null && t !== tag[i]) continue
-            let s = (dot(vecs[i], g.sum) - (self ? weights[i] : 0)) / denom
-            if (useTemporal && usable[i].durMs < TEMPORAL_SHORT_MS) {
-              if (prevOwner === j && nextOwner === j) s += TEMPORAL_BOTH_BONUS
-              else if (prevOwner === j || nextOwner === j) s += TEMPORAL_ONE_BONUS
-            }
+            const s = (dot(vecs[i], g.sum) - (self ? weights[i] : 0)) / denom
             if (s > bestSim) {
               bestSim = s
               best = j
@@ -575,7 +564,56 @@ function regroupWith(
       }
       return owner
     }
-    let owner = reassign(majors, false)
+    // 收敛后对短句做单轮同步时间连续性平滑（不重跑长句重归属，也不破坏各组最小句数不变量）
+    const smoothTemporal = (owner: number[], majors: number[][]): number[] => {
+      const m = majors.length
+      const sums = majors.map((_, j) => sumOf(owner.map((o, i) => (o === j ? i : -1)).filter((i) => i >= 0)))
+      const counts = sums.map((g) => g.n)
+      const minKeep = counts.map((c, j) => (auto && tagOf(majors[j]) === null ? Math.min(c, MIN_GROUP) : 1))
+      const left = [...counts]
+      const next = [...owner]
+      for (let i = 0; i < n; i++) {
+        const cur = owner[i]
+        if (cur < 0 || fixed.has(i) || usable[i].durMs >= TEMPORAL_SHORT_MS) continue
+        if (left[cur] <= minKeep[cur]) continue
+        const pos = timePos[i]
+        let prevOwner = -1
+        let nextOwner = -1
+        if (pos > 0) {
+          const p = timeOrder[pos - 1]
+          if (usable[i].startMs! - usable[p].endMs! <= TEMPORAL_GAP_MS) prevOwner = owner[p]
+        }
+        if (pos >= 0 && pos + 1 < timeOrder.length) {
+          const q = timeOrder[pos + 1]
+          if (usable[q].startMs! - usable[i].endMs! <= TEMPORAL_GAP_MS) nextOwner = owner[q]
+        }
+        if (prevOwner < 0 && nextOwner < 0) continue
+        let best = cur
+        let bestSim = -Infinity
+        for (let j = 0; j < m; j++) {
+          const g = sums[j]
+          const self = cur === j
+          const denom = g.w - (self ? weights[i] : 0)
+          if (denom <= 1e-9) continue
+          const t = tagOf(majors[j])
+          if (tag[i] !== null && t !== null && t !== tag[i]) continue
+          let s = (dot(vecs[i], g.sum) - (self ? weights[i] : 0)) / denom
+          if (prevOwner === j && nextOwner === j) s += TEMPORAL_BOTH_BONUS
+          else if (prevOwner === j || nextOwner === j) s += TEMPORAL_ONE_BONUS
+          if (s > bestSim) {
+            bestSim = s
+            best = j
+          }
+        }
+        if (best !== cur) {
+          left[cur]--
+          left[best]++
+          next[i] = best
+        }
+      }
+      return next
+    }
+    let owner = reassign(majors)
     // 自动人数：重新归属后再检验一遍——太小、像同一人杂音的小组、与别组分不开的组并掉后重做（最多 8 轮）
     for (let round = 0; auto && round < 8 && majors.length > 1; round++) {
       const groups = majors.map((ms, j) => ({ ms, g: sumOf(owner.map((o, i) => (o === j ? i : -1)).filter((i) => i >= 0)) }))
@@ -583,11 +621,11 @@ function regroupWith(
       if (!pair) break
       const [from, into] = pair
       majors = majors.map((ms, j) => (j === into ? [...ms, ...majors[from]] : ms)).filter((_, j) => j !== from)
-      owner = reassign(majors, false)
+      owner = reassign(majors)
     }
     if (hasTimes && majors.length > 1) {
       majors = majors.map((_, j) => owner.map((o, i) => (o === j ? i : -1)).filter((i) => i >= 0)).filter((ms) => ms.length)
-      owner = reassign(majors, true)
+      if (majors.length > 1) owner = smoothTemporal(owner, majors)
     }
     clusterList = majors.map((_, j) => owner.map((o, i) => (o === j ? i : -1)).filter((i) => i >= 0)).filter((ms) => ms.length)
   } else {
@@ -697,10 +735,11 @@ export function printScore(mean: ArrayLike<number>, print: ArrayLike<number>): n
   return aa > 0 && bb > 0 ? ab / Math.sqrt(aa * bb) : -1
 }
 
-/** 多原型声纹匹配分（D-053）：取与该人所有已保存原型的最高分，兼顾线下近讲 / 线上压缩等跨信道 */
-export function voiceprintScore(mean: ArrayLike<number>, prototypes: ArrayLike<number>[]): number {
-  let best = -1
+/** 多原型声纹匹配分（D-053）：取与该人所有已保存原型及全局主均值的最高分，兼顾线下近讲 / 线上压缩等跨信道 */
+export function voiceprintScore(mean: ArrayLike<number>, prototypes: ArrayLike<number>[], primaryVector?: ArrayLike<number>): number {
+  let best = primaryVector && primaryVector.length === mean.length ? printScore(mean, primaryVector) : -1
   for (const p of prototypes) {
+    if (p.length !== mean.length) continue
     const s = printScore(mean, p)
     if (s > best) best = s
   }
@@ -722,8 +761,8 @@ export function identifySpeakers(
     for (const p of prints) {
       if (taken.has(p.id)) continue
       const protos = (p.prototypes?.length ? p.prototypes : [p.vector]).filter((v) => v.length === g.mean.length)
-      if (!protos.length) continue
-      const s = voiceprintScore(g.mean, protos)
+      if (!protos.length && p.vector.length !== g.mean.length) continue
+      const s = voiceprintScore(g.mean, protos, p.vector)
       if (s >= PRINT_MATCH) cand.push({ key: g.key, id: p.id, s })
     }
   }
@@ -747,31 +786,59 @@ export function blendVoiceprint(old: ArrayLike<number>, oldN: number, add: Array
 }
 
 /**
+ * 会议内给说话人改名并记住声音时，决定应更新哪条已有声纹记录（D-053）：
+ * 仅当未改换名字时才复用原 voiceprint_id；纠正自动误认名字或改成另一个人的名字时只按新名字匹配，绝不篡改原声纹主人的记录。
+ */
+export function resolveVoiceprintTarget<T extends { id: number; name: string }>(
+  speaker: { name: string | null; voiceprint_id: number | null; auto_named: number | boolean },
+  cleanName: string,
+  prints: T[]
+): T | null {
+  if (speaker.voiceprint_id !== null && speaker.name === cleanName) {
+    const byId = prints.find((p) => p.id === speaker.voiceprint_id && p.name === cleanName)
+    if (byId) return byId
+  }
+  return prints.find((p) => p.name === cleanName) ?? null
+}
+
+/**
  * 纯净声纹提取（D-053）：从说话人的逐句声纹中剔除离群脏句（混进来的别人、笑声、重噪声），再按有效时长加权平均。
- * 至少 4 句时丢弃与组均值相似度最低的 25%（以及低于 0.45 的离群段，保证至少留 2 句），从源头防止声纹库污染。
+ * 判离群先用等权留一法平均相似度（防止混入的 1 句异人长句凭高时长权重绑架初始均值），至少 4 句时丢弃最低 25% 及显著离群段。
  */
 export function extractVoiceprint(items: Array<{ v: ArrayLike<number>; durMs: number }>): Float32Array | null {
   const valid = items.filter((it) => it.durMs >= MIN_EMBED_MS && it.v.length > 0)
   if (!valid.length) return null
   const dim = valid[0].v.length
   const normed = valid.map((it) => ({ u: normalize(it.v), w: segmentWeight(it.durMs) }))
-  const init = new Group(dim)
-  for (const x of normed) init.add(x.u, x.w)
-  if (normed.length < 4) return init.mean()
-  const baseMean = normalize(init.mean())
-  const scored = normed.map((x) => ({ ...x, sim: dot(x.u, baseMean) })).sort((a, b) => b.sim - a.sim)
+  if (normed.length < 4) {
+    const init = new Group(dim)
+    for (const x of normed) init.add(x.u, x.w)
+    return init.mean()
+  }
+  const sumU = new Float32Array(dim)
+  for (const x of normed) for (let d = 0; d < dim; d++) sumU[d] += x.u[d]
+  const denom = normed.length - 1
+  const scored = normed.map((x) => ({ ...x, sim: (dot(x.u, sumU) - 1) / denom })).sort((a, b) => b.sim - a.sim)
   const keepCount = Math.max(2, Math.ceil(scored.length * 0.75))
-  const kept = scored.slice(0, keepCount).filter((x, idx) => idx < 2 || x.sim >= 0.45)
+  const topMean = (scored[0].sim + scored[1].sim) / 2
+  const floor = Math.min(0.35, topMean * 0.6)
+  const kept = scored.slice(0, keepCount).filter((x, idx) => idx < 2 || x.sim >= floor)
   const clean = new Group(dim)
   for (const x of kept) clean.add(x.u, x.w)
   return clean.mean()
 }
 
 /**
- * 合并多原型声纹（D-053）：新原型与已有某个原型高度相似（≥ PROTOTYPE_MERGE_SIM）则融合更新该原型；
- * 否则作为新信道/新环境原型追加（最多 MAX_PROTOTYPES 个，满员时合并最接近的一对），避免把近讲与线上压缩糊成一个均值。
+ * 合并多原型声纹（D-053）：新原型与已有某个原型同信道相似（≥ PROTOTYPE_MERGE_SIM）则融合更新该原型；
+ * 否则在样本数足够（≥ PRINT_MIN_SEGMENTS）时作为跨信道新原型追加（最多 MAX_PROTOTYPES 个，满员时合并最接近的一对），
+ * 拦截高方差单句短样本进入独立原型槽位。
  */
-export function mergePrototypes(existing: Float32Array[], next: Float32Array, max = MAX_PROTOTYPES): Float32Array[] {
+export function mergePrototypes(
+  existing: Float32Array[],
+  next: Float32Array,
+  max = MAX_PROTOTYPES,
+  addCount = PRINT_MIN_SEGMENTS
+): Float32Array[] {
   const protos: Float32Array[] = existing.map((v) => Float32Array.from(v))
   const add: Float32Array = Float32Array.from(next)
   if (!protos.length) return [add]
@@ -786,6 +853,10 @@ export function mergePrototypes(existing: Float32Array[], next: Float32Array, ma
   }
   if (bestIdx >= 0 && bestSim >= PROTOTYPE_MERGE_SIM) {
     protos[bestIdx] = blendVoiceprint(protos[bestIdx], 2, add, 1)
+    return protos
+  }
+  if (addCount < PRINT_MIN_SEGMENTS) {
+    if (bestIdx >= 0 && bestSim >= PRINT_MATCH) protos[bestIdx] = blendVoiceprint(protos[bestIdx], 4, add, 1)
     return protos
   }
   protos.push(add)
@@ -835,10 +906,12 @@ export function decodePrototypes(buf: Buffer | null | undefined, dim: number): F
 export const RESPLIT_MIN_MS = 3500
 export const RESPLIT_MAX_SIM = 0.55
 export const RESPLIT_MAX_MARGIN = 0.08
+export const RESPLIT_LOW_SIM_MARGIN = 0.18
+export const RESPLIT_MIN_RUNNER_UP = 0.25
 
 /**
- * 会后/导入全局精分（D-053）：找出疑似混入多人的长段（≥ 3.5 秒、未手动锁定、且与归属说话人相似度低或与次优说话人过于接近），
- * 按可疑程度从高到低返回最多 limit 个段 id，供会后用全场已知说话人质心重新按窗口切分。
+ * 会后/导入全局精分（D-053）：找出疑似混入多人的长段（≥ 3.5 秒、未手动锁定、次优说话人有足够竞争力且与当前归属接近），
+ * 排除远场单人正常低分长句（次优说话人很远），按可疑程度从高到低返回最多 limit 个段 id。
  */
 export function findSuspiciousMixed(
   items: Array<{ id: number; speaker: number | null; v: ArrayLike<number> | null; durMs: number; locked?: boolean }>,
@@ -860,12 +933,66 @@ export function findSuspiciousMixed(
       if (s > runnerUp) runnerUp = s
     }
     const margin = own - runnerUp
-    if (own < RESPLIT_MAX_SIM || margin < RESPLIT_MAX_MARGIN) {
-      cands.push({ id: it.id, badness: Math.max(RESPLIT_MAX_SIM - own, RESPLIT_MAX_MARGIN - margin) })
+    const closeRace = margin < RESPLIT_MAX_MARGIN && runnerUp >= RESPLIT_MIN_RUNNER_UP
+    const weakAndContested = own < RESPLIT_MAX_SIM && margin < RESPLIT_LOW_SIM_MARGIN && runnerUp >= RESPLIT_MIN_RUNNER_UP
+    if (closeRace || weakAndContested) {
+      cands.push({ id: it.id, badness: Math.max(RESPLIT_MAX_MARGIN - margin, RESPLIT_MAX_SIM - own - margin) })
     }
   }
   cands.sort((a, b) => b.badness - a.badness)
   return cands.slice(0, limit).map((c) => c.id)
+}
+
+export interface AssignedPart {
+  speakerId: number | null
+  startSample: number
+  endSample: number
+  embedding: Float32Array | null
+}
+
+/** 会后重切（D-053）：合并相邻且归属同一说话人的子段；若全部子段归属同一人则只剩 1 段，调用方跳过重转写 */
+export function mergeAssignedParts(parts: AssignedPart[], sampleRate = 16000): AssignedPart[] {
+  const out: Array<{ speakerId: number | null; startSample: number; endSample: number; g: Group | null }> = []
+  for (const p of parts) {
+    const last = out.at(-1)
+    const u = p.embedding ? normalize(p.embedding) : null
+    const w = segmentWeight(Math.round(((p.endSample - p.startSample) / sampleRate) * 1000))
+    if (last && last.speakerId === p.speakerId) {
+      last.endSample = p.endSample
+      if (u) {
+        last.g ??= new Group(u.length)
+        last.g.add(u, w)
+      }
+      continue
+    }
+    let g: Group | null = null
+    if (u) {
+      g = new Group(u.length)
+      g.add(u, w)
+    }
+    out.push({ speakerId: p.speakerId, startSample: p.startSample, endSample: p.endSample, g })
+  }
+  return out.map((o) => ({
+    speakerId: o.speakerId,
+    startSample: o.startSample,
+    endSample: o.endSample,
+    embedding: o.g ? o.g.mean() : null
+  }))
+}
+
+function contentChars(s: string): number {
+  return s.replace(/[\s\p{P}\p{S}]+/gu, '').length
+}
+
+/** 会后重切守卫（D-008）：至少 2 段、每段都有非空文本，且合计有效字数不低于原段的 65%（原段 ≥ 6 字时），否则保留原段不丢字 */
+export function canReplaceResplit(originalText: string, partTexts: string[]): boolean {
+  if (partTexts.length < 2 || partTexts.some((t) => !t.trim())) return false
+  const origLen = contentChars(originalText)
+  if (origLen >= 6) {
+    const nextLen = partTexts.reduce((s, t) => s + contentChars(t), 0)
+    if (nextLen < Math.ceil(origLen * 0.65)) return false
+  }
+  return true
 }
 
 export interface VoicedPart {
@@ -876,25 +1003,26 @@ export interface VoicedPart {
 
 /**
  * 句内切开的各段先算声纹，相邻且是同一个人的合回一段（少一次识别、转写上下文更完整）：
- * 没有声纹的短段跟随前一段；与当前段的平均相似度达到 SAME_SPEAKER 视为同一人。
+ * 没有声纹的短段跟随前一段；与当前段的平均相似度达到 SAME_SPEAKER 视为同一人（按有效时长加权，D-053）。
  */
-export function mergeAdjacentParts(parts: VoicedPart[]): VoicedPart[] {
+export function mergeAdjacentParts(parts: VoicedPart[], sampleRate = 16000): VoicedPart[] {
   const out: Array<{ start: number; end: number; g: Group | null }> = []
   for (const p of parts) {
     const cur = out.at(-1)
     const u = p.v ? normalize(p.v) : null
+    const w = segmentWeight(Math.round(((p.end - p.start) / sampleRate) * 1000))
     if (cur && (!u || !cur.g || cur.g.avg(u) >= SAME_SPEAKER)) {
       cur.end = p.end
       if (u) {
         cur.g ??= new Group(u.length)
-        cur.g.add(u)
+        cur.g.add(u, w)
       }
       continue
     }
     let g: Group | null = null
     if (u) {
       g = new Group(u.length)
-      g.add(u)
+      g.add(u, w)
     }
     out.push({ start: p.start, end: p.end, g })
   }
