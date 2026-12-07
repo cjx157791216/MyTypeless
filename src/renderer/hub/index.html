@@ -268,10 +268,15 @@
               </div>
 
               <div class="tab-panel" data-tab="transcript">
-                <div class="card-head transcript-head">
-                  <span class="hint"></span>
-                  <span class="row-actions">
+                <div class="card-head transcript-head" id="transcript-head">
+                  <span class="hint" id="transcript-hint"></span>
+                  <span class="row-actions" id="transcript-actions">
+                    <button id="btn-transcript-trim" class="btn mini">删减转写</button>
                     <button id="btn-transcript-export" class="btn mini">导出 Markdown</button>
+                  </span>
+                  <span class="row-actions hidden" id="transcript-trim-actions">
+                    <button id="btn-trim-delete" class="btn mini danger" disabled>删除所选</button>
+                    <button id="btn-trim-cancel" class="btn mini">取消</button>
                   </span>
                 </div>
                 <div id="transcript" class="transcript"></div>

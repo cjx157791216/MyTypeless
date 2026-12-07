@@ -16,7 +16,7 @@ export function toast(msg: string, ms = 2200): void {
   toastTimer = window.setTimeout(() => el.classList.add('hidden'), ms)
 }
 
-export type PopoverItem = { label: string; color?: string; onClick: () => void } | { header: string } | 'sep'
+export type PopoverItem = { label: string; color?: string; danger?: boolean; onClick: () => void } | { header: string } | 'sep'
 
 /** 在元素下方弹出菜单；点别处或按 Esc 关闭 */
 export function showPopover(anchor: HTMLElement, items: PopoverItem[]): void {
@@ -29,6 +29,7 @@ export function showPopover(anchor: HTMLElement, items: PopoverItem[]): void {
       pop.appendChild(Object.assign(document.createElement('div'), { className: 'label', textContent: it.header }))
     } else {
       const b = document.createElement('button')
+      if (it.danger) b.className = 'danger'
       if (it.color) {
         const dot = document.createElement('i')
         dot.style.background = it.color

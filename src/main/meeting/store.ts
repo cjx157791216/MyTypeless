@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import type { MeetingDetail, MeetingDiagram, MeetingFolder, MeetingSegment, MeetingSource, MeetingSpeaker, MeetingStatus, MeetingSummary, MeetingTrack, Voiceprint } from '../../shared/types'
 import { SAMPLE_RATE } from '../live.ts'
-import { EMBED_MODEL } from './cluster.ts'
+import { EMBED_MODEL, decodePrototypes, encodePrototypes } from './cluster.ts'
 
 /**
  * 会议存储（D-015、D-016）：会议、说话人（含每人一个声音特征向量）、按句的转写、已保存的声纹。
@@ -41,6 +41,12 @@ export function ensureFolderSchema(d: SqlConn): void {
   if (!cols.has('folder_id')) d.exec(`ALTER TABLE meetings ADD COLUMN folder_id TEXT`) // NULL = 未分类；旧行加列后自动 NULL，无需回填
   if (!cols.has('deleted_at')) d.exec(`ALTER TABLE meetings ADD COLUMN deleted_at INTEGER`) // NULL = 正常；非 NULL = 移入回收站的时间戳（软删除）
   d.exec(`CREATE INDEX IF NOT EXISTS idx_meetings_folder ON meetings(folder_id)`)
+}
+
+/** 声纹多原型存储结构（D-053）：增量补列，老行 prototypes 为 NULL，读取时自动回退为 [vector] */
+export function ensureVoiceprintSchema(d: SqlConn): void {
+  const cols = new Set((d.prepare(`PRAGMA table_info(voiceprints)`).all() as Array<{ name: string }>).map((c) => c.name))
+  if (!cols.has('prototypes')) d.exec(`ALTER TABLE voiceprints ADD COLUMN prototypes BLOB`)
 }
 
 const ms = (samples: number) => Math.round((samples / SAMPLE_RATE) * 1000)
@@ -412,6 +418,28 @@ export function addSegment(
   return Number(info.lastInsertRowid)
 }
 
+/** 会后全局精分原子替换混合段（D-053）：把一个混入多人的长段替换成切开后的多段，保证不丢字 */
+export function replaceSegment(
+  meetingId: string,
+  oldSegmentId: number,
+  parts: Array<{ speakerId: number | null; startSample: number; endSample: number; text: string; embedding: Float32Array | null; track: MeetingTrack }>
+): Array<{ id: number; embedding: Float32Array | null }> {
+  if (!parts.length) return []
+  const d = db()
+  const inserted: Array<{ id: number; embedding: Float32Array | null }> = []
+  d.transaction(() => {
+    d.prepare(`DELETE FROM meeting_segments WHERE id = ? AND meeting_id = ?`).run(oldSegmentId, meetingId)
+    const stmt = d.prepare(
+      `INSERT INTO meeting_segments (meeting_id, speaker_id, start_sample, end_sample, text, embedding, track) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    for (const p of parts) {
+      const info = stmt.run(meetingId, p.speakerId, p.startSample, p.endSample, p.text, toBlob(p.embedding), p.track)
+      inserted.push({ id: Number(info.lastInsertRowid), embedding: p.embedding })
+    }
+  })()
+  return inserted
+}
+
 /** 逐句声纹（D-020）：会后按人数重新区分说话人用 */
 export function setSegmentEmbedding(id: number, v: Float32Array): void {
   db().prepare(`UPDATE meeting_segments SET embedding = ? WHERE id = ?`).run(toBlob(v), id)
@@ -473,11 +501,38 @@ export function relabelSpeakers(meetingId: string): void {
   })()
 }
 
-/** 删掉没有句子的说话人（重新归类、合并之后） */
+/** 删掉没有句子的说话人（重新归类、合并、删减转写之后） */
 export function pruneSpeakers(meetingId: string): void {
   db()
     .prepare(`DELETE FROM meeting_speakers WHERE meeting_id = ? AND NOT EXISTS (SELECT 1 FROM meeting_segments g WHERE g.speaker_id = meeting_speakers.id)`)
     .run(meetingId)
+}
+
+/**
+ * 彻底删除指定转写句子及其逐句声纹（D-054），并自动清理不再有发言的说话人（其余说话人编号不变）。
+ * 仅允许进行中（recording / paused）与已完成（done）且不在回收站的会议；返回实际删除的句数。
+ */
+export function deleteSegments(meetingId: string, segmentIds: number[]): number {
+  const ids = [...new Set(segmentIds.filter((n) => Number.isInteger(n) && n > 0))]
+  if (!ids.length) return 0
+  const row = getMeetingRow(meetingId)
+  if (!row || row.deleted_at !== null) return 0
+  if (row.status === 'processing' || row.status === 'interrupted') return 0
+  const d = db()
+  const CHUNK = 500
+  let deleted = 0
+  d.transaction(() => {
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const batch = ids.slice(i, i + CHUNK)
+      const placeholders = batch.map(() => '?').join(', ')
+      const info = d
+        .prepare(`DELETE FROM meeting_segments WHERE meeting_id = ? AND id IN (${placeholders})`)
+        .run(meetingId, ...batch)
+      deleted += Number(info.changes)
+    }
+    if (deleted > 0) pruneSpeakers(meetingId)
+  })()
+  return deleted
 }
 
 // —— 声纹库（D-016）——
@@ -492,20 +547,42 @@ export function listVoiceprints(): Voiceprint[] {
   }>).map((r) => ({ id: r.id, name: r.name, samples: r.samples, createdAt: r.created_at, updatedAt: r.updated_at }))
 }
 
-export function voiceprintVectors(): Array<{ id: number; name: string; samples: number; vector: Float32Array }> {
-  return (db().prepare(`SELECT id, name, samples, vector FROM voiceprints WHERE model = ?`).all(EMBED_MODEL) as Array<{ id: number; name: string; samples: number; vector: Buffer }>).map(
-    (r) => ({ id: r.id, name: r.name, samples: r.samples, vector: fromBlob(r.vector)! })
-  )
+export function voiceprintVectors(): Array<{ id: number; name: string; samples: number; vector: Float32Array; prototypes: Float32Array[] }> {
+  return (
+    db().prepare(`SELECT id, name, samples, vector, prototypes FROM voiceprints WHERE model = ?`).all(EMBED_MODEL) as Array<{
+      id: number
+      name: string
+      samples: number
+      vector: Buffer
+      prototypes: Buffer | null
+    }>
+  ).map((r) => {
+    const vector = fromBlob(r.vector)!
+    const decoded = decodePrototypes(r.prototypes, vector.length)
+    return { id: r.id, name: r.name, samples: r.samples, vector, prototypes: decoded.length ? decoded : [vector] }
+  })
 }
 
-export function saveVoiceprint(p: { id?: number | null; name: string; vector: Float32Array; samples: number }): number {
+export function saveVoiceprint(p: { id?: number | null; name: string; vector: Float32Array; prototypes?: Float32Array[]; samples: number }): number {
   const d = db()
   const now = Date.now()
+  const protos = p.prototypes?.length ? p.prototypes : [p.vector]
+  const protoBlob = encodePrototypes(protos)
   if (p.id) {
-    d.prepare(`UPDATE voiceprints SET name = ?, vector = ?, samples = ?, model = ?, updated_at = ? WHERE id = ?`).run(p.name, toBlob(p.vector), p.samples, EMBED_MODEL, now, p.id)
+    d.prepare(`UPDATE voiceprints SET name = ?, vector = ?, prototypes = ?, samples = ?, model = ?, updated_at = ? WHERE id = ?`).run(
+      p.name,
+      toBlob(p.vector),
+      protoBlob,
+      p.samples,
+      EMBED_MODEL,
+      now,
+      p.id
+    )
     return p.id
   }
-  const info = d.prepare(`INSERT INTO voiceprints (name, vector, samples, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`).run(p.name, toBlob(p.vector), p.samples, EMBED_MODEL, now, now)
+  const info = d
+    .prepare(`INSERT INTO voiceprints (name, vector, prototypes, samples, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(p.name, toBlob(p.vector), protoBlob, p.samples, EMBED_MODEL, now, now)
   return Number(info.lastInsertRowid)
 }
 

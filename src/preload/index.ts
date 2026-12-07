@@ -83,6 +83,7 @@ const api = {
     setTitle: (id: string, title: string) => ipcRenderer.invoke(IPC.meetingSetTitle, id, title),
     renameSpeaker: (id: string, speakerId: number, name: string, remember: boolean) => ipcRenderer.invoke(IPC.meetingRenameSpeaker, id, speakerId, name, remember),
     assignSegment: (id: string, segmentId: number, speakerId: number | 'new') => ipcRenderer.invoke(IPC.meetingAssignSegment, id, segmentId, speakerId),
+    deleteSegments: (id: string, segmentIds: number[]) => ipcRenderer.invoke(IPC.meetingDeleteSegments, id, segmentIds),
     mergeSpeakers: (id: string, from: number, into: number) => ipcRenderer.invoke(IPC.meetingMergeSpeakers, id, from, into),
     saveMinutes: (id: string, markdown: string) => ipcRenderer.invoke(IPC.meetingSaveMinutes, id, markdown),
     regenerate: (id: string) => ipcRenderer.invoke(IPC.meetingRegenerate, id),

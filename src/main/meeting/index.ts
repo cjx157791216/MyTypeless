@@ -22,11 +22,20 @@ import {
   WINDOW_MIN_PART_MS,
   WINDOW_MS,
   blendVoiceprint,
+  canReplaceResplit,
+  dot,
+  extractVoiceprint,
+  findSuspiciousMixed,
   identifySpeakers,
   mergeAdjacentParts,
-  printScore,
+  mergeAssignedParts,
+  mergePrototypes,
+  normalize,
   regroup,
+  resolveVoiceprintTarget,
   splitByWindows,
+  voiceprintScore,
+  type AssignedPart,
   type ClusterItem,
   type VoicedPart
 } from './cluster'
@@ -48,6 +57,7 @@ import {
   samplesToMs,
   snapCuts,
   splitByTurns,
+  trimSilenceRange,
   turnsInUtterance,
   type Part,
   type Utterance
@@ -106,7 +116,7 @@ interface Active {
   source: MeetingSource
   appName: string
   tracks: Track[]
-  prints: Array<{ id: number; name: string; samples: number; vector: Float32Array }>
+  prints: Array<{ id: number; name: string; samples: number; vector: Float32Array; prototypes: Float32Array[] }>
   embeddings: Map<number, Float32Array> // 句子 id → 声音特征（只在内存，整理完丢弃）
   asr: AsrProvider
   words: string[]
@@ -136,11 +146,15 @@ export interface MeetingHooks {
   setCapture(on: boolean, micDeviceId: string): void
 }
 
+type VoiceprintBaseline = { vector: Float32Array; prototypes: Float32Array[]; samples: number }
+
 export class MeetingManager {
   private active: Active | null = null
   private processing: { id: string; stage: string } | null = null
   /** 纪要已完成的请求结果（按会议）：生成失败后重试只补没完成的段；生成成功或删除会议时清掉 */
   private minutesCache = new Map<string, Map<string, string>>()
+  /** 未整理完的会议在开场前的声纹快照（voiceprintId → 基线；本场新建为 null），避免会中改名 + 会后整理把同一场重复累加两遍 */
+  private printBaselines = new Map<string, Map<number, VoiceprintBaseline | null>>()
   private notice: { text: string; until: number } | null = null
   private hooks: MeetingHooks
 
@@ -238,13 +252,18 @@ export class MeetingManager {
     const tracks: Track[] = []
     if (micPath) tracks.push(this.newTrack(0, micPath, expected))
     if (appPath) tracks.push(this.newTrack(1, appPath, expectedRemote))
+    const initialPrints = store.voiceprintVectors()
+    this.printBaselines.set(
+      id,
+      new Map(initialPrints.map((p) => [p.id, { vector: p.vector, prototypes: p.prototypes, samples: p.samples }]))
+    )
     const a: Active = {
       id,
       title,
       source,
       appName,
       tracks,
-      prints: store.voiceprintVectors(),
+      prints: initialPrints,
       embeddings: new Map(),
       asr,
       words: listWords().map((w) => w.word),
@@ -615,13 +634,18 @@ export class MeetingManager {
       await speakerModel.ensure().catch(() => undefined)
     }
     const t = this.newTrack(0, path, expected)
+    const initialPrints = store.voiceprintVectors()
+    this.printBaselines.set(
+      id,
+      new Map(initialPrints.map((p) => [p.id, { vector: p.vector, prototypes: p.prototypes, samples: p.samples }]))
+    )
     const a: Active = {
       id,
       title,
       source: 'mic',
       appName: '',
       tracks: [t],
-      prints: store.voiceprintVectors(),
+      prints: initialPrints,
       embeddings: new Map(),
       asr,
       words: listWords().map((w) => w.word),
@@ -692,21 +716,61 @@ export class MeetingManager {
     if (!sp || sp.meeting_id !== meetingId) return { remembered: false }
     let remembered = false
     const clean = name.trim() || null
+    const baselines = this.printBaselines.get(meetingId)
+    const revertOldBaseline = (oldVpId: number | null, nextVpId: number | null) => {
+      if (!baselines || !oldVpId || oldVpId === nextVpId || sp.auto_named) return
+      if (!baselines.has(oldVpId)) return
+      const stillUsed = store.listSpeakers(meetingId).some((s) => s.id !== speakerId && !s.auto_named && s.voiceprint_id === oldVpId)
+      if (stillUsed) return
+      const base = baselines.get(oldVpId) ?? null
+      if (!base) {
+        store.deleteVoiceprint(oldVpId)
+        baselines.delete(oldVpId)
+      } else {
+        const oldVp = store.voiceprintVectors().find((p) => p.id === oldVpId)
+        if (oldVp) store.saveVoiceprint({ id: oldVpId, name: oldVp.name, vector: base.vector, prototypes: base.prototypes, samples: base.samples })
+      }
+    }
     store.updateSpeaker(speakerId, { name: clean, autoNamed: false }) // 用户改过名：不再按声纹复核（D-042）
     // 旧声纹模型的会议：声纹与当前声纹库不可比，只改名不保存声纹（D-026）
     if (clean && remember && store.usesCurrentModel(meetingId)) {
-      const v = this.speakerVector(meetingId, sp.track, speakerId)
+      const emb = this.active?.id === meetingId ? this.active.embeddings : store.segmentEmbeddings(meetingId)
+      const validSegs = store
+        .listSegments(meetingId)
+        .filter((s) => s.speakerId === speakerId && emb.has(s.id) && samplesToMs(s.endSample - s.startSample) >= MIN_EMBED_MS).length
+      // 纯净声纹提取（D-053）：优先从该说话人的逐句声纹里剔除离群脏句并按时长加权，防止单句误分污染声纹库
+      const v = this.cleanSpeakerVoiceprint(meetingId, sp.track, speakerId, emb) ?? this.speakerVector(meetingId, sp.track, speakerId)
       if (v) {
-        const n = Math.max(1, store.listSegments(meetingId).filter((s) => s.speakerId === speakerId).length)
-        const existing = store.voiceprintVectors().find((p) => p.id === sp.voiceprint_id) ?? store.voiceprintVectors().find((p) => p.name === clean)
-        const vector = existing ? blendVoiceprint(existing.vector, existing.samples, v, n) : v
-        const id = store.saveVoiceprint({ id: existing?.id, name: clean, vector, samples: (existing?.samples ?? 0) + n })
-        store.updateSpeaker(speakerId, { voiceprintId: id })
+        const n = Math.max(1, validSegs)
+        const allPrints = store.voiceprintVectors()
+        // 仅当未更换名字时复用原 voiceprint_id；纠正自动误认或改换他人名字时只按新名字匹配，绝不篡改原主人声纹（D-053）
+        const existing = resolveVoiceprintTarget(sp, clean, allPrints)
+        if (!baselines && existing && !sp.auto_named && sp.voiceprint_id === existing.id && sp.name === clean) {
+          // 已整理完的会议对同一说话人重复点确定：不重复累加样本数
+          remembered = true
+        } else {
+          if (baselines && existing && !baselines.has(existing.id)) {
+            baselines.set(existing.id, { vector: existing.vector, prototypes: existing.prototypes, samples: existing.samples })
+          }
+          const base = baselines ? (existing ? (baselines.get(existing.id) ?? null) : null) : existing
+          const vector = base ? blendVoiceprint(base.vector, base.samples, v, n) : v
+          const prototypes = base ? mergePrototypes(base.prototypes, v, undefined, n) : [v]
+          const id = store.saveVoiceprint({ id: existing?.id, name: clean, vector, prototypes, samples: (base?.samples ?? 0) + n })
+          if (baselines && !existing) baselines.set(id, null)
+          revertOldBaseline(sp.voiceprint_id, id)
+          store.updateSpeaker(speakerId, { voiceprintId: id })
+          if (this.active) this.active.prints = store.voiceprintVectors()
+          remembered = true
+        }
+      } else if (sp.voiceprint_id && sp.name !== clean) {
+        revertOldBaseline(sp.voiceprint_id, null)
+        store.updateSpeaker(speakerId, { voiceprintId: null })
         if (this.active) this.active.prints = store.voiceprintVectors()
-        remembered = true
       }
-    } else if (!remember && sp.voiceprint_id && clean !== sp.name) {
+    } else if (sp.voiceprint_id) {
+      revertOldBaseline(sp.voiceprint_id, null)
       store.updateSpeaker(speakerId, { voiceprintId: null })
+      if (this.active) this.active.prints = store.voiceprintVectors()
     }
     this.hooks.onChanged(meetingId)
     return { remembered }
@@ -721,6 +785,34 @@ export class MeetingManager {
     store.setSegmentSpeaker(segmentId, target, true)
     store.pruneSpeakers(meetingId)
     this.hooks.onChanged(meetingId)
+  }
+
+  /** 彻底删除指定的转写句子及其逐句声纹（D-054）；会中删除时同步清理内存声纹并重建在线归类器 */
+  deleteSegments(meetingId: string, segmentIds: number[]): { ok: boolean; deleted: number; error?: string } {
+    if (this.processing?.id === meetingId) return { ok: false, deleted: 0, error: '会议正在整理中，完成后再删减' }
+    const row = store.getMeetingRow(meetingId)
+    if (!row || row.deleted_at !== null) return { ok: false, deleted: 0, error: '会议不存在' }
+    if (row.status === 'processing') return { ok: false, deleted: 0, error: '会议正在整理中，完成后再删减' }
+    if (row.status === 'interrupted') return { ok: false, deleted: 0, error: '请先继续整理该会议后再删减' }
+    const deleted = store.deleteSegments(meetingId, segmentIds)
+    if (deleted > 0) {
+      this.minutesCache.delete(meetingId)
+      if (this.active?.id === meetingId) {
+        for (const id of segmentIds) this.active.embeddings.delete(id)
+        const remaining = store.listSegments(meetingId)
+        for (const t of this.active.tracks) {
+          const trackSegs = remaining.filter((s) => s.track === t.track)
+          t.clusterer.clear()
+          for (const s of trackSegs) {
+            const v = this.active.embeddings.get(s.id)
+            if (v && s.speakerId !== null) t.clusterer.seed(s.speakerId, v, samplesToMs(s.endSample - s.startSample))
+          }
+          t.lastSpeaker = trackSegs.at(-1)?.speakerId ?? null
+        }
+      }
+      this.hooks.onChanged(meetingId)
+    }
+    return { ok: true, deleted }
   }
 
   mergeSpeakers(meetingId: string, from: number, into: number): void {
@@ -776,6 +868,7 @@ export class MeetingManager {
     if (this.active?.id === meetingId || this.processing?.id === meetingId) return false
     for (const path of store.deleteMeeting(meetingId)) removeFile(path)
     this.minutesCache.delete(meetingId)
+    this.printBaselines.delete(meetingId)
     return true
   }
 
@@ -882,14 +975,14 @@ export class MeetingManager {
             .then(() => diarizer.turns(t.audioPath, ctxStart, u.end - ctxStart))
             .then((r) => (r ? splitByTurns(u.start, u.end, turnsInUtterance(ctxStart, u.start, u.end, r)) : whole))
             .catch(() => whole)) as Promise<Part[]>
-    // 切好后立刻排队算每段声纹；分段模型切出的同一人相邻段合回一段再识别（按窗口切的已按人分好，不再合）
+    // 切好后立刻排队算每段声纹（先裁掉句首句尾静音留白再抽声纹，D-053）；分段模型切出的同一人相邻段合回一段再识别
     const planned: Promise<VoicedPart[]> = partsReady.then(async (parts) => {
       const voiced = await Promise.all(
         parts.map(async (p) => ({
           ...p,
           v:
             samplesToMs(p.end - p.start) >= MIN_EMBED_MS
-              ? ((await (a.diarChain = a.diarChain.then(() => diarizer.embed(t.audioPath, p.start, p.end - p.start)).catch(() => null))) as Float32Array | null)
+              ? ((await (a.diarChain = a.diarChain.then(() => this.embedTrimmed(t.audioPath, p.start, p.end)).catch(() => null))) as Float32Array | null)
               : null
         }))
       )
@@ -926,7 +1019,7 @@ export class MeetingManager {
       else if (speakerModel.ready() && samplesToMs(p.end - p.start) >= MIN_EMBED_MS && ++a.embedFailed === 3 && !a.embedOk) {
         this.flash('说话人区分暂时不可用（声纹计算失败），本场会议先只转写；结束后可手动标注说话人')
       }
-      const speakerId = v ? this.assignSpeaker(a, t, v) : t.lastSpeaker
+      const speakerId = v ? this.assignSpeaker(a, t, v, samplesToMs(p.end - p.start)) : t.lastSpeaker
       const id = store.addSegment(a.id, { speakerId, startSample: p.start, endSample: p.end, text, embedding: v, track: t.track })
       if (v) a.embeddings.set(id, v)
       t.lastSpeaker = speakerId
@@ -945,11 +1038,11 @@ export class MeetingManager {
       for (const s of pending) {
         const t = this.track(a, s.track)
         if (!t || samplesToMs(s.endSample - s.startSample) < MIN_EMBED_MS) continue
-        const v = await (a.diarChain = a.diarChain.then(() => diarizer.embed(t.audioPath, s.startSample, s.endSample - s.startSample)).catch(() => null))
+        const v = await (a.diarChain = a.diarChain.then(() => this.embedTrimmed(t.audioPath, s.startSample, s.endSample)).catch(() => null))
         if (!(v instanceof Float32Array)) continue
         a.embeddings.set(s.id, v)
         store.setSegmentEmbedding(s.id, v)
-        store.setSegmentSpeaker(s.id, this.assignSpeaker(a, t, v))
+        store.setSegmentSpeaker(s.id, this.assignSpeaker(a, t, v, samplesToMs(s.endSample - s.startSample)))
       }
       this.hooks.onChanged(a.id)
     } finally {
@@ -978,8 +1071,25 @@ export class MeetingManager {
   }
 
   /** 在线归类（名字由定期整体归类时按声纹库认出，见 applyRegroup） */
-  private assignSpeaker(a: Active, t: Track, v: Float32Array): number {
-    return t.clusterer.assign(v, () => store.addSpeaker(a.id, t.track), t.expected === AUTO_SPEAKERS ? t.autoCap : t.expected).key
+  private assignSpeaker(a: Active, t: Track, v: Float32Array, durMs?: number): number {
+    return t.clusterer.assign(v, () => store.addSpeaker(a.id, t.track), t.expected === AUTO_SPEAKERS ? t.autoCap : t.expected, durMs).key
+  }
+
+  /** 抽声纹前裁掉句首句尾静音留白（D-053），减少房间底噪对短句声纹的污染 */
+  private embedTrimmed(audioPath: string, start: number, end: number): Promise<Float32Array | null> {
+    let from = start
+    let to = end
+    try {
+      const raw = readRange(audioPath, start, end)
+      if (raw.length) {
+        const trimmed = trimSilenceRange(raw, start, end)
+        from = trimmed.start
+        to = trimmed.end
+      }
+    } catch {
+      /* 读失败时直接按原范围提取 */
+    }
+    return diarizer.embed(audioPath, from, to - from)
   }
 
   private async transcribeRange(
@@ -1021,6 +1131,7 @@ export class MeetingManager {
     removeFile(row?.audio_path ?? null)
     removeFile(row?.app_audio_path ?? null)
     store.updateMeeting(meetingId, { status: 'done', audioPath: null, appAudioPath: null })
+    this.printBaselines.delete(meetingId)
     this.processing = null
     this.emit()
     this.hooks.onChanged(meetingId)
@@ -1076,12 +1187,12 @@ export class MeetingManager {
     }
     for (const [id, v] of store.segmentEmbeddings(meetingId)) if (!embeddings.has(id)) embeddings.set(id, v)
     const segments = store.listSegments(meetingId)
-    // 缺声纹的句子（异常恢复、模型下载较晚）从临时录音补算
+    // 缺声纹的句子（异常恢复、模型下载较晚）从临时录音补算（先裁掉首尾静音留白，D-053）
     if (speakerModel.ready()) {
       for (const s of segments) {
         const path = paths.find(([tr]) => tr === s.track)?.[1]
         if (!path || !existsSync(path) || embeddings.has(s.id) || samplesToMs(s.endSample - s.startSample) < MIN_EMBED_MS) continue
-        const v = await diarizer.embed(path, s.startSample, s.endSample - s.startSample)
+        const v = await this.embedTrimmed(path, s.startSample, s.endSample)
         if (v) {
           embeddings.set(s.id, v)
           store.setSegmentEmbedding(s.id, v)
@@ -1098,40 +1209,156 @@ export class MeetingManager {
       if (first) store.mergeSpeakers(sp.id, first)
       else byPrint.set(key, sp.id)
     }
-    const counts = new Map<number, number>()
-    for (const s of store.listSegments(meetingId)) if (s.speakerId !== null && embeddings.has(s.id)) counts.set(s.speakerId, (counts.get(s.speakerId) ?? 0) + 1)
-    for (const [track] of paths) {
+    for (const [track, trackPath] of paths) {
       const expected = store.expectedOf(row, track)
       // 还没有说话人的句子先在线归类，再整体重新归类（每一路各自进行）
       const online = new OnlineClusterer()
       const trackSegs = segments.filter((s) => s.track === track)
       for (const s of trackSegs) {
         const v = embeddings.get(s.id)
-        if (v && s.speakerId !== null) online.seed(s.speakerId, v)
+        if (v && s.speakerId !== null) online.seed(s.speakerId, v, samplesToMs(s.endSample - s.startSample))
       }
       for (const s of trackSegs) {
         const v = embeddings.get(s.id)
         if (v && s.speakerId === null) {
-          const { key } = online.assign(v, () => store.addSpeaker(meetingId, track), expected || Infinity)
+          const { key } = online.assign(v, () => store.addSpeaker(meetingId, track), expected || Infinity, samplesToMs(s.endSample - s.startSample))
           store.setSegmentSpeaker(s.id, key)
           s.speakerId = key
         }
       }
-      const means = this.applyRegroup(meetingId, track, embeddings, prints, expected ?? null, null)
-      // 保存每人的声音特征（D-016：用于会后“记住这个声音”）；已关联声纹的人顺带更新声纹
+      let means = this.applyRegroup(meetingId, track, embeddings, prints, expected ?? null, null)
+      // 会后/导入全局精分（D-053）：临时录音还在且已分出 ≥2 人时，用全场已知说话人质心复查疑似混入多人的长段并按窗口重切
+      if (trackPath && existsSync(trackPath) && speakerModel.ready() && expected !== 1 && means.size >= 2) {
+        if (await this.resplitMixedSegments(meetingId, track, trackPath, embeddings, means)) {
+          means = this.applyRegroup(meetingId, track, embeddings, prints, expected ?? null, null)
+        }
+      }
+      const counts = new Map<number, number>()
+      for (const s of store.listSegments(meetingId)) if (s.track === track && s.speakerId !== null && embeddings.has(s.id)) counts.set(s.speakerId, (counts.get(s.speakerId) ?? 0) + 1)
+      // 保存每人的声音特征（D-016：用于会后“记住这个声音”）；只更新用户手动确认过名字的说话人，禁止自动认出反向污染声纹库（D-053）
+      const baselines = this.printBaselines.get(meetingId)
+      const latestPrints = store.usesCurrentModel(meetingId) ? store.voiceprintVectors() : []
       for (const sp of store.listSpeakers(meetingId)) {
         const c = means.get(sp.id)
         if (!c || sp.track !== track) continue
         store.updateSpeaker(sp.id, { centroid: c })
-        if (sp.voiceprint_id && sp.name) {
-          const vp = prints.find((p) => p.id === sp.voiceprint_id)
+        if (sp.voiceprint_id && sp.name && !sp.auto_named && baselines) {
+          const vp = latestPrints.find((p) => p.id === sp.voiceprint_id)
           const n = counts.get(sp.id) ?? 0
-          // 自动认出的人只在整场声音仍然很像时才更新声纹，免得认错一次把声纹带偏（D-042）
-          if (vp && n && (!sp.auto_named || printScore(c, vp.vector) >= PRINT_MATCH)) store.saveVoiceprint({ id: vp.id, name: vp.name, vector: blendVoiceprint(vp.vector, vp.samples, c, n), samples: vp.samples + n })
+          const clean = this.cleanSpeakerVoiceprint(meetingId, track, sp.id, embeddings) ?? c
+          if (vp && n) {
+            const base = baselines.has(vp.id) ? (baselines.get(vp.id) ?? null) : { vector: vp.vector, prototypes: vp.prototypes, samples: vp.samples }
+            store.saveVoiceprint({
+              id: vp.id,
+              name: vp.name,
+              vector: base ? blendVoiceprint(base.vector, base.samples, clean, n) : clean,
+              prototypes: base ? mergePrototypes(base.prototypes, clean, undefined, n) : [clean],
+              samples: (base?.samples ?? 0) + n
+            })
+          }
         }
       }
     }
     store.relabelSpeakers(meetingId) // 「说话人 N」按出场顺序重新编号
+  }
+
+  /**
+   * 会后/导入全局精分（D-053）：对疑似混入多人的长段（≥ 3.5 秒，次优说话人接近），
+   * 用全场整理出的各说话人质心跑 1.5 秒滑窗重新切分、合并相邻同人子段后再重转写；任一子段失败或丢字时保留原段（D-008）。
+   */
+  private async resplitMixedSegments(
+    meetingId: string,
+    track: MeetingTrack,
+    audioPath: string,
+    embeddings: Map<number, Float32Array>,
+    means: Map<number, Float32Array>
+  ): Promise<boolean> {
+    const segs = store.listSegments(meetingId).filter((s) => s.track === track)
+    const suspicious = findSuspiciousMixed(
+      segs.map((s) => ({ id: s.id, speaker: s.speakerId, v: embeddings.get(s.id) ?? null, durMs: samplesToMs(s.endSample - s.startSample), locked: s.locked })),
+      means
+    )
+    if (!suspicious.length) return false
+    const speakerIds = [...means.keys()]
+    const w = (SAMPLE_RATE * WINDOW_MS) / 1000
+    const hop = (SAMPLE_RATE * WINDOW_HOP_MS) / 1000
+    const minPart = (SAMPLE_RATE * WINDOW_MIN_PART_MS) / 1000
+    let asr: AsrProvider | null = null
+    let words: string[] = []
+    let splitAny = false
+
+    for (const segId of suspicious) {
+      const seg = segs.find((s) => s.id === segId)
+      if (!seg) continue
+      const vecs: Array<{ center: number; v: Float32Array }> = []
+      for (let s = seg.startSample; s + w <= seg.endSample + hop / 2; s += hop) {
+        const st = Math.min(s, seg.endSample - w)
+        const v = await diarizer.embed(audioPath, st, w).catch(() => null)
+        if (v) vecs.push({ center: st + w / 2, v })
+      }
+      if (vecs.length < 2) continue
+      const wins = vecs.map(({ center, v }) => {
+        const u = normalize(v)
+        return { center, scores: speakerIds.map((sp) => dot(u, means.get(sp)!)) }
+      })
+      const rawPcm = readRange(audioPath, seg.startSample, seg.endSample)
+      const parts = snapCuts(splitByWindows(seg.startSample, seg.endSample, wins, minPart), rawPcm, seg.startSample)
+      if (parts.length < 2) continue
+
+      const assigned: AssignedPart[] = []
+      for (const p of parts) {
+        const v = samplesToMs(p.end - p.start) >= MIN_EMBED_MS ? await this.embedTrimmed(audioPath, p.start, p.end).catch(() => null) : null
+        let spId = seg.speakerId
+        if (v) {
+          const u = normalize(v)
+          let bestSp = speakerIds[0]
+          let bestSim = -Infinity
+          for (const sp of speakerIds) {
+            const sc = dot(u, means.get(sp)!)
+            if (sc > bestSim) {
+              bestSim = sc
+              bestSp = sp
+            }
+          }
+          spId = bestSp
+        } else if (assigned.length) {
+          spId = assigned.at(-1)!.speakerId
+        }
+        assigned.push({ speakerId: spId, startSample: p.start, endSample: p.end, embedding: v })
+      }
+      const mergedParts = mergeAssignedParts(assigned, SAMPLE_RATE)
+      if (mergedParts.length < 2) continue
+
+      if (!asr) {
+        const candidateAsr = meetingAsr(loadSettings())
+        if (typeof candidateAsr === 'string') return false
+        asr = candidateAsr
+        words = listWords().map((wd) => wd.word)
+      }
+
+      const nextParts: Array<{ speakerId: number | null; startSample: number; endSample: number; text: string; embedding: Float32Array | null; track: MeetingTrack }> = []
+      let failed = false
+      for (const mp of mergedParts) {
+        try {
+          const pcm = normalizeLoudness(readRange(audioPath, mp.startSample, mp.endSample))
+          const text = (await asr.transcribe(pcm16ToWav(pcm, SAMPLE_RATE, 1), { vocabulary: words })).text.trim()
+          if (!text || isHallucination(text)) {
+            failed = true
+            break
+          }
+          nextParts.push({ speakerId: mp.speakerId, startSample: mp.startSample, endSample: mp.endSample, text, embedding: mp.embedding, track })
+        } catch {
+          failed = true
+          break
+        }
+      }
+      if (failed || !canReplaceResplit(seg.text, nextParts.map((p) => p.text))) continue
+      const inserted = store.replaceSegment(meetingId, seg.id, nextParts)
+      embeddings.delete(seg.id)
+      for (const row of inserted) if (row.embedding) embeddings.set(row.id, row.embedding)
+      splitAny = true
+    }
+    return splitAny
   }
 
   /**
@@ -1147,6 +1374,7 @@ export class MeetingManager {
     live: Track | null
   ): Map<number, Float32Array> & { changed?: boolean } {
     const segs = store.listSegments(meetingId).filter((s) => s.track === track)
+    const activePrints = store.usesCurrentModel(meetingId) ? prints : [] // 旧声纹模型的会议不认（D-026）
     // 用户起过名的人不被并掉（名字跟着他大多数句子走，混进来的别人的句子照常挪走，见 regroup）；声纹自动认出的名字不算——名字随后复核（D-042）
     const named = new Set(store.listSpeakers(meetingId).filter((s) => s.name && !s.auto_named && s.track === track).map((s) => s.id))
     const items: ClusterItem[] = segs.map((s) => ({
@@ -1154,9 +1382,12 @@ export class MeetingManager {
       speaker: s.speakerId,
       v: embeddings.get(s.id) ?? null,
       durMs: samplesToMs(s.endSample - s.startSample),
+      startMs: samplesToMs(s.startSample),
+      endMs: samplesToMs(s.endSample),
       locked: s.locked
     }))
-    const result = regroup(items, { expected, named, create: () => store.addSpeaker(meetingId, track) })
+    const knownPrints = activePrints.map((p) => ({ id: p.id, vector: p.vector, prototypes: p.prototypes }))
+    const result = regroup(items, { expected, named, knownPrints, create: () => store.addSpeaker(meetingId, track) })
     let changed = false
     for (const s of segs) {
       const target = result.assign.get(s.id)
@@ -1166,31 +1397,30 @@ export class MeetingManager {
       }
     }
     store.pruneSpeakers(meetingId)
-    if (!store.usesCurrentModel(meetingId)) prints = [] // 旧声纹模型的会议不认（D-026）
-    // 声纹自动认出的名字先复核：组里的人变了、分数掉到 PRINT_KEEP 以下就撤掉，下面重新认（D-042）
+    // 声纹自动认出的名字先复核：组里的人变了、分数掉到 PRINT_KEEP 以下就撤掉，下面重新认（D-042、D-053）
     for (const sp of store.listSpeakers(meetingId)) {
       if (sp.track !== track || !sp.auto_named || !sp.voiceprint_id) continue
       const mean = result.means.get(sp.id)
-      const vp = prints.find((p) => p.id === sp.voiceprint_id)
+      const vp = activePrints.find((p) => p.id === sp.voiceprint_id)
       // 这一组可用的声纹太少（短句为主）、声纹已被删除：保留原名
-      if (!mean || !vp || (result.sizes.get(sp.id) ?? 0) < PRINT_MIN_SEGMENTS || printScore(mean, vp.vector) >= PRINT_KEEP) continue
+      if (!mean || !vp || (result.sizes.get(sp.id) ?? 0) < PRINT_MIN_SEGMENTS || voiceprintScore(mean, vp.prototypes, vp.vector) >= PRINT_KEEP) continue
       store.updateSpeaker(sp.id, { name: null, voiceprintId: null, autoNamed: false })
       changed = true
     }
-    // 还没有名字的人：用整组声音按声纹库认（D-022；本场已用过的声纹不再给别人，两路一起算）
+    // 还没有名字的人：用整组声音按多原型声纹库认（D-022、D-053；本场已用过的声纹不再给别人，两路一起算）
     let speakers = store.listSpeakers(meetingId)
     const taken = new Set(speakers.flatMap((sp) => (sp.voiceprint_id ? [sp.voiceprint_id] : [])))
     const groups = speakers.flatMap((sp) => {
       const mean = result.means.get(sp.id)
       return !sp.name && sp.track === track && mean ? [{ key: sp.id, mean, n: result.sizes.get(sp.id) ?? 0 }] : []
     })
-    for (const [key, id] of identifySpeakers(groups, prints, taken)) {
-      const vp = prints.find((p) => p.id === id)
+    for (const [key, id] of identifySpeakers(groups, activePrints, taken)) {
+      const vp = activePrints.find((p) => p.id === id)
       if (!vp) continue
       store.updateSpeaker(key, { name: vp.name, voiceprintId: vp.id, autoNamed: true })
       changed = true
     }
-    // 自动人数：同一个声纹的人被拆成了两组（还没名字的一组也很像这一路里已认出的某人，且最像的就是他）——并回去（D-042）
+    // 自动人数：同一个声纹的人被拆成了两组（还没名字的一组也很像这一路里已认出的某人，且最像的就是他）——并回去（D-042、D-053）
     const moved = new Map<number, number>()
     if (expected === AUTO_SPEAKERS) {
       speakers = store.listSpeakers(meetingId)
@@ -1201,8 +1431,8 @@ export class MeetingManager {
         if (sp.track !== track || sp.name || !mean || n < PRINT_MIN_SEGMENTS) continue
         if (segs.some((s) => s.locked && result.assign.get(s.id) === sp.id)) continue // 用户手动指定过句子的人不动
         let best: { id: number; s: number } | null = null
-        for (const p of prints) {
-          const s = printScore(mean, p.vector)
+        for (const p of activePrints) {
+          const s = voiceprintScore(mean, p.prototypes, p.vector)
           if (!best || s > best.s) best = { id: p.id, s }
         }
         const holder = best && best.s >= PRINT_MATCH ? holders.find((h) => h.voiceprint_id === best!.id) : undefined
@@ -1224,13 +1454,30 @@ export class MeetingManager {
       for (const s of segs) {
         const v = embeddings.get(s.id)
         const sp = finalOf(result.assign.get(s.id))
-        if (v && sp !== undefined) live.clusterer.seed(sp, v)
+        if (v && sp !== undefined) live.clusterer.seed(sp, v, samplesToMs(s.endSample - s.startSample))
       }
       const last = segs.at(-1)
       if (last) live.lastSpeaker = finalOf(result.assign.get(last.id)) ?? live.lastSpeaker
       live.autoCap = Math.max(2, result.means.size + 1)
     }
     return Object.assign(result.means, { changed })
+  }
+
+  /** 从该说话人的逐句声纹里提取纯净声纹（剔除离群脏句并按有效时长加权，D-053） */
+  private cleanSpeakerVoiceprint(
+    meetingId: string,
+    track: MeetingTrack,
+    speakerId: number,
+    cachedEmbeddings?: Map<number, Float32Array>
+  ): Float32Array | null {
+    const emb = cachedEmbeddings ?? (this.active?.id === meetingId ? this.active.embeddings : store.segmentEmbeddings(meetingId))
+    const segs = store.listSegments(meetingId).filter((s) => s.track === track && s.speakerId === speakerId)
+    const items: Array<{ v: Float32Array; durMs: number }> = []
+    for (const s of segs) {
+      const v = emb.get(s.id)
+      if (v) items.push({ v, durMs: samplesToMs(s.endSample - s.startSample) })
+    }
+    return extractVoiceprint(items)
   }
 
   private speakerVector(meetingId: string, track: MeetingTrack, speakerId: number): Float32Array | null {

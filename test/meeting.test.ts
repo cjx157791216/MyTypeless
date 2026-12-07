@@ -1,9 +1,32 @@
 // 会议模式（D-015）：分句、说话人聚类、纪要整理、Markdown 展示
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ALIGN_TOLERANCE, DENOISE_MAX_LAG, MEETING_VAD, MEETING_VAD_DENOISED, UtteranceSegmenter, alignPad, denoiseLagging, overloaded, planFeed, samplesToMs, snapCuts, splitByTurns, turnsInUtterance } from '../src/main/meeting/segmenter.ts'
+import { ALIGN_TOLERANCE, DENOISE_MAX_LAG, MEETING_VAD, MEETING_VAD_DENOISED, UtteranceSegmenter, alignPad, denoiseLagging, overloaded, planFeed, samplesToMs, snapCuts, splitByTurns, trimSilenceRange, turnsInUtterance } from '../src/main/meeting/segmenter.ts'
 import { readFileSync } from 'node:fs'
-import { AUTO_SPEAKERS, OnlineClusterer, regroup, identifySpeakers, printScore, splitByWindows, blendVoiceprint, cosine, normalize, mergeAdjacentParts, type ClusterItem } from '../src/main/meeting/cluster.ts'
+import {
+  AUTO_SPEAKERS,
+  MAX_PROTOTYPES,
+  OnlineClusterer,
+  blendVoiceprint,
+  canReplaceResplit,
+  cosine,
+  decodePrototypes,
+  encodePrototypes,
+  extractVoiceprint,
+  findSuspiciousMixed,
+  identifySpeakers,
+  mergeAdjacentParts,
+  mergeAssignedParts,
+  mergePrototypes,
+  normalize,
+  printScore,
+  regroup,
+  resolveVoiceprintTarget,
+  segmentWeight,
+  splitByWindows,
+  voiceprintScore,
+  type ClusterItem
+} from '../src/main/meeting/cluster.ts'
 import { buildTranscript, chunkTranscript, formatClock, formatDuration, minutesHeader, cleanMinutesBody, exportMarkdown, generateDiagrams, generateMinutesBody, parseDiagrams, chunkNotesSystemPrompt, mergeNotesSystemPrompt } from '../src/main/meeting/minutes.ts'
 import { renderMarkdown } from '../src/shared/markdown.ts'
 import { normalizeLoudness } from '../src/main/meeting/enhance.ts'
@@ -695,4 +718,277 @@ test('generateDiagrams：从纪要提炼图表；模型输出 NONE 时为空', a
   assert.match(calls[0][0], /会议内容分析/)
   assert.match(calls[0][1], /<transcript>/)
   assert.deepEqual(await generateDiagrams('纪要', { complete: async () => 'NONE' }), [])
+})
+
+// —— 声纹准确率优化（D-053）——
+
+test('时长加权（D-053）：长句权重高于短碎句，且有上限不被单条长独白垄断', () => {
+  assert.ok(segmentWeight(900) < segmentWeight(3000))
+  assert.equal(segmentWeight(3000), 1)
+  assert.equal(segmentWeight(6000), 2)
+  assert.equal(segmentWeight(20000), 2)
+  // 同一人有 3 句长句 + 2 句偏噪短句：加权均值更靠近长句而非被短句均分拉偏
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const a = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0]).slice(0, 3)
+  const noise = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[1]).slice(0, 2)
+  const items: ClusterItem[] = [
+    ...a.map((x, i) => ({ id: i, speaker: 1, v: x.v, durMs: 5500, locked: false })),
+    ...noise.map((x, i) => ({ id: 10 + i, speaker: 1, v: x.v, durMs: 900, locked: false }))
+  ]
+  const weighted = regroup(items, { expected: null, create: () => 99 }).means.get(1)!
+  const pureA = normalize(a[0].v)
+  const pureB = normalize(noise[0].v)
+  assert.ok(cosine(weighted, pureA) > cosine(weighted, pureB) + 0.15)
+})
+
+test('纯净声纹提取（D-053）：剔除组里混进的异人脏句后再算声纹，防污染', () => {
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const A = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0])
+  const B = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[1])
+  const cleanRef = extractVoiceprint(A.slice(0, 6).map((x) => ({ v: x.v, durMs: 3000 })))!
+  // 模拟组里混进了 2 句 B 的话
+  const contaminated = [
+    ...A.slice(0, 6).map((x) => ({ v: x.v, durMs: 3000 })),
+    ...B.slice(0, 2).map((x) => ({ v: x.v, durMs: 1200 }))
+  ]
+  const extracted = extractVoiceprint(contaminated)!
+  // 与纯 A 高度一致、与 B 的相似度明显低于简单平均
+  const naive = Float32Array.from(cleanRef, (_, d) => contaminated.reduce((s, it) => s + normalize(it.v)[d], 0) / contaminated.length)
+  assert.ok(printScore(extracted, cleanRef) > printScore(naive, cleanRef), '剔除离群后更接近纯净本人')
+  assert.ok(printScore(extracted, normalize(B[0].v)) < printScore(naive, normalize(B[0].v)), '剔除离群后离混入的别人更远')
+})
+
+test('多原型声纹与序列化（D-053）：跨信道保留独立原型、相似原型融合、最多 MAX_PROTOTYPES 个', () => {
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const cleanA = extractVoiceprint(shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0]).map((x) => ({ v: x.v, durMs: 3000 })))!
+  const playedA = extractVoiceprint(shortTurns.filter((x) => x.ch === 'played' && x.spk === spks[0]).map((x) => ({ v: x.v, durMs: 3000 })))!
+  // 极其接近的向量直接融合，不膨胀数量
+  const same = mergePrototypes([cleanA], cleanA)
+  assert.equal(same.length, 1)
+  // 跨信道/不同声学环境保留为多原型（相似度 < PROTOTYPE_MERGE_SIM）
+  const shifted = Float32Array.from(cleanA, (x, i) => (i % 3 === 0 ? -x * 0.5 : x))
+  let protos = mergePrototypes([cleanA], shifted)
+  assert.equal(protos.length, 2)
+  assert.ok(voiceprintScore(shifted, protos) > 0.99)
+  assert.ok(voiceprintScore(cleanA, protos) > 0.99)
+  // 序列化往返逐位一致
+  const decoded = decodePrototypes(encodePrototypes(protos), cleanA.length)
+  assert.equal(decoded.length, 2)
+  assert.deepEqual(Array.from(decoded[0]), Array.from(protos[0]))
+  assert.deepEqual(Array.from(decoded[1]), Array.from(protos[1]))
+  // 超过上限自动合并最接近的一对，不超过 MAX_PROTOTYPES
+  for (let k = 0; k < 8; k++) {
+    const v = Float32Array.from(cleanA, (x, i) => ((i + k) % 4 === 0 ? -x * 0.3 : x))
+    protos = mergePrototypes(protos, v)
+  }
+  assert.ok(protos.length <= MAX_PROTOTYPES)
+  // identifySpeakers 支持多原型命中
+  const hits = identifySpeakers([{ key: 1, mean: playedA, n: 4 }], [{ id: 42, vector: cleanA, prototypes: [cleanA, playedA] }])
+  assert.equal(hits.get(1), 42)
+})
+
+test('时间连续性平滑（D-053）：夹在 A 两句之间的模糊短句不乱跳，清晰异人照常切换；无声纹短段跟近邻', () => {
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const A = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0]).slice(0, 5)
+  const B = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[1]).slice(0, 5)
+  const a0 = normalize(A[0].v)
+  const b0 = normalize(B[0].v)
+  // 造一个几乎居中、略偏向 B（+0.015）的 1.1s 模糊短句，夹在 A 的两句中间（间隔 300ms）
+  const ambiguous = Float32Array.from(a0, (_, i) => a0[i] * 0.49 + b0[i] * 0.51)
+  const items: ClusterItem[] = [
+    ...A.slice(0, 3).map((x, i) => ({ id: i, speaker: 1, v: x.v, durMs: 3000, startMs: i * 3500, endMs: i * 3500 + 3000, locked: false })),
+    { id: 50, speaker: 1, v: ambiguous, durMs: 1100, startMs: 10800, endMs: 11900, locked: false },
+    ...A.slice(3, 5).map((x, i) => ({ id: 3 + i, speaker: 1, v: x.v, durMs: 3000, startMs: 12200 + i * 3500, endMs: 15200 + i * 3500, locked: false })),
+    ...B.map((x, i) => ({ id: 10 + i, speaker: 2, v: x.v, durMs: 3000, startMs: 30000 + i * 3500, endMs: 33000 + i * 3500, locked: false })),
+    // 没有声纹的 0.4s 极短句紧跟在 B 后面（原 speaker 标错成 1）
+    { id: 99, speaker: 1, v: null, durMs: 400, startMs: 47200, endMs: 47600, locked: false }
+  ]
+  const r = regroup(items, { expected: 2, create: () => 999 })
+  const spA = r.assign.get(0)!
+  const spB = r.assign.get(10)!
+  assert.notEqual(spA, spB)
+  assert.equal(r.assign.get(50), spA, '夹在 A 中间的模糊短句被时间连续性稳住')
+  assert.equal(r.assign.get(99), spB, '无声纹极短句跟随紧邻的 B')
+})
+
+test('已知声纹先验（D-053）：自动人数模式下，只说了 2 句的熟人有保存声纹时不被吞并', () => {
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const A = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[1])
+  const B = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0])
+  const printB = extractVoiceprint(B.slice(2).map((x) => ({ v: x.v, durMs: 3000 })))!
+  const set = [...A, ...B.slice(0, 2)]
+  const items: ClusterItem[] = set.map((x, i) => ({ id: i, speaker: 1, v: x.v, durMs: x.d * 1000, locked: false }))
+  let next = 100
+  const blind = regroup(items, { expected: AUTO_SPEAKERS, create: () => next++ })
+  assert.equal(new Set(blind.assign.values()).size, 1, '无声纹先验时 2 句不单算一人')
+  const guided = regroup(items, { expected: AUTO_SPEAKERS, knownPrints: [{ id: 7, prototypes: [printB] }], create: () => next++ })
+  assert.equal(new Set(guided.assign.values()).size, 2, '有已知声纹先验时保住只说了 2 句的熟人')
+})
+
+test('静音裁剪与疑似混合段检测（D-053）：抽声纹前裁掉首尾留白；会后检出混入两人的长段', () => {
+  // 0.5s 静音 + 1.5s 语音 + 0.5s 静音
+  const lead = silence(500)
+  const mid = speech(1500)
+  const tail = silence(500)
+  const pcm = new Int16Array(lead.length + mid.length + tail.length)
+  pcm.set(lead, 0)
+  pcm.set(mid, lead.length)
+  pcm.set(tail, lead.length + mid.length)
+  const trimmed = trimSilenceRange(pcm, 10000, 10000 + pcm.length)
+  assert.ok(trimmed.start > 10000 + 4000, `裁掉句首静音：${trimmed.start}`)
+  assert.ok(trimmed.end < 10000 + pcm.length - 4000, `裁掉句尾静音：${trimmed.end}`)
+  assert.ok(trimmed.end - trimmed.start >= SR * 1.4, '保留完整人声')
+
+  // 疑似混合段检测
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const aVec = normalize(shortTurns.find((x) => x.ch === 'clean' && x.spk === spks[0])!.v)
+  const bVec = normalize(shortTurns.find((x) => x.ch === 'clean' && x.spk === spks[1])!.v)
+  const mixed = normalize(Float32Array.from(aVec, (_, i) => aVec[i] + bVec[i]))
+  const means = new Map<number, Float32Array>([
+    [1, aVec],
+    [2, bVec]
+  ])
+  const bad = findSuspiciousMixed(
+    [
+      { id: 1, speaker: 1, v: aVec, durMs: 5000, locked: false }, // 纯净段：不选
+      { id: 2, speaker: 1, v: mixed, durMs: 5000, locked: false }, // 混人长段：选中
+      { id: 3, speaker: 1, v: mixed, durMs: 2000, locked: false }, // 太短：不选
+      { id: 4, speaker: 1, v: mixed, durMs: 5000, locked: true } // 手动锁定：不选
+    ],
+    means
+  )
+  assert.deepEqual(bad, [2])
+
+  // 远场单人长句（own 偏低约 0.50，但与次优说话人相差很远）：不是混合段，不触发无谓重切
+  const orthogonal = new Float32Array(aVec.length)
+  orthogonal[0] = 1
+  const farFieldSingle = normalize(Float32Array.from(aVec, (x, i) => x * 0.5 + (i === 1 ? 0.85 : 0)))
+  const farMeans = new Map<number, Float32Array>([
+    [1, aVec],
+    [2, Float32Array.from(aVec, (x) => -x)]
+  ])
+  assert.deepEqual(findSuspiciousMixed([{ id: 9, speaker: 1, v: farFieldSingle, durMs: 6000, locked: false }], farMeans), [])
+  void orthogonal
+})
+
+test('静音裁剪抗瞬态爆音（D-053）：句尾敲击/拍桌高能量尖峰不会把整句正常人声当成静音裁掉', () => {
+  // 0.3s 静音 + 2.2s 正常人声（振幅 800，RMS 约 565）+ 0.06s 拍桌爆音（振幅 24000，RMS 约 17000）+ 0.3s 静音
+  const lead = silence(300)
+  const voice = Int16Array.from({ length: Math.round(2.2 * SR) }, (_, i) => Math.round(800 * Math.sin((2 * Math.PI * 220 * i) / SR)))
+  const bang = Int16Array.from({ length: Math.round(0.06 * SR) }, (_, i) => Math.round(24000 * Math.sin((2 * Math.PI * 110 * i) / SR)))
+  const tail = silence(300)
+  const pcm = new Int16Array(lead.length + voice.length + bang.length + tail.length)
+  pcm.set(lead, 0)
+  pcm.set(voice, lead.length)
+  pcm.set(bang, lead.length + voice.length)
+  pcm.set(tail, lead.length + voice.length + bang.length)
+  const trimmed = trimSilenceRange(pcm, 0, pcm.length)
+  assert.ok(trimmed.start <= lead.length + SR * 0.05, `人声起点未被爆音吞掉：${trimmed.start}`)
+  assert.ok(trimmed.end - trimmed.start >= SR * 2.0, `完整保留 2s 以上人声：${(trimmed.end - trimmed.start) / SR}s`)
+})
+
+test('纯净声纹抗长句污染与多原型门控（D-053）：3 句短句混入 1 句异人长句仍能剔除异人；单句短样本不膨胀独立噪声原型', () => {
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const A = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0])
+  const B = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[1])
+  const refA = extractVoiceprint(A.slice(0, 5).map((x) => ({ v: x.v, durMs: 3000 })))!
+  // 本人 3 句 1.1s 短句 + 异人 1 句 6.0s 长句（权重最大）
+  const mixed = [
+    ...A.slice(0, 3).map((x) => ({ v: x.v, durMs: 1100 })),
+    { v: B[0].v, durMs: 6000 }
+  ]
+  const cleaned = extractVoiceprint(mixed)!
+  assert.ok(printScore(cleaned, refA) > 0.7, `保持为本人声纹：${printScore(cleaned, refA)}`)
+  assert.ok(printScore(cleaned, normalize(B[0].v)) < 0.45, `异人长句已被剔除：${printScore(cleaned, normalize(B[0].v))}`)
+
+  // 同信道跨场次（相似度约 0.78）融合为 1 个原型；仅 1 句短样本不会向已有声纹追加独立噪声原型
+  const sameChannelNext = extractVoiceprint(A.slice(3, 7).map((x) => ({ v: x.v, durMs: 3000 })))!
+  assert.equal(mergePrototypes([refA], sameChannelNext).length, 1, '同信道跨会议融合更新')
+  const singleNoisy = normalize(B[1].v)
+  assert.equal(mergePrototypes([refA], singleNoisy, MAX_PROTOTYPES, 1).length, 1, '单句低样本不新增独立原型')
+})
+
+test('改名声纹防串扰（D-053）：纠正自动误认名字时不篡改原主人声纹；确认同名时正常更新', () => {
+  const prints = [
+    { id: 5, name: '张三' },
+    { id: 8, name: '李四' }
+  ]
+  // 自动认成「张三」（id=5），用户纠正为「王五」→ 绝不能命中 id=5，应新建（null）
+  assert.equal(resolveVoiceprintTarget({ name: '张三', voiceprint_id: 5, auto_named: 1 }, '王五', prints), null)
+  // 自动认成「张三」（id=5），用户纠正为已有的「李四」→ 命中「李四」（id=8），不动「张三」
+  assert.equal(resolveVoiceprintTarget({ name: '张三', voiceprint_id: 5, auto_named: 1 }, '李四', prints)?.id, 8)
+  // 自动认成「张三」（id=5），用户点击确认就是「张三」→ 命中 id=5
+  assert.equal(resolveVoiceprintTarget({ name: '张三', voiceprint_id: 5, auto_named: 1 }, '张三', prints)?.id, 5)
+  // 手动标过「张三」（id=5），后发现标错人改为「王五」→ 不篡改库里的「张三」，按新名字新建
+  assert.equal(resolveVoiceprintTarget({ name: '张三', voiceprint_id: 5, auto_named: 0 }, '王五', prints), null)
+})
+
+test('会后重切防丢字与同人子段合并（D-053 / D-008）：相邻同人合并、无换人不拆、子段丢字或空文本拒绝替换', () => {
+  const v1 = new Float32Array([1, 0, 0])
+  const v2 = new Float32Array([0, 1, 0])
+  // 滑窗切成两段但重算声纹后都归属 sp=1：合并后只剩 1 段，不拆句、不调 ASR
+  const sameSp = mergeAssignedParts([
+    { speakerId: 1, startSample: 0, endSample: 24000, embedding: v1 },
+    { speakerId: 1, startSample: 24000, endSample: 56000, embedding: v1 }
+  ])
+  assert.equal(sameSp.length, 1)
+  assert.deepEqual([sameSp[0].startSample, sameSp[0].endSample], [0, 56000])
+
+  // [sp1, sp1, sp2] → 合并前两段为 [sp1, sp2]
+  const twoSp = mergeAssignedParts([
+    { speakerId: 1, startSample: 0, endSample: 20000, embedding: v1 },
+    { speakerId: 1, startSample: 20000, endSample: 40000, embedding: v1 },
+    { speakerId: 2, startSample: 40000, endSample: 64000, embedding: v2 }
+  ])
+  assert.equal(twoSp.length, 2)
+  assert.deepEqual(twoSp.map((p) => [p.speakerId, p.startSample, p.endSample]), [
+    [1, 0, 40000],
+    [2, 40000, 64000]
+  ])
+
+  // 子段识别完整：允许替换；任一子段为空或总有效字数大幅缩水：拒绝替换保住原段（D-008）
+  assert.equal(canReplaceResplit('我们今天先把接口联调完，明天我来负责回归测试。', ['我们今天先把接口联调完。', '明天我来负责回归测试。']), true)
+  assert.equal(canReplaceResplit('我们今天先把接口联调完，明天我来负责回归测试。', ['', '明天我来负责回归测试。']), false)
+  assert.equal(canReplaceResplit('我们今天先把接口联调完，明天我来负责回归测试。', ['好', '测试']), false)
+})
+
+test('带时间线的真人短句回归与长会议已知声纹保护（D-053）：开启时间平滑后 1～4 人自动人数仍全对；长会议 3 句熟人不吞并', () => {
+  const spks = [...new Set(shortTurns.map((x) => x.spk))].sort()
+  const combos: string[][] = []
+  const pick = (start: number, cur: string[], k: number) => {
+    if (cur.length === k) return combos.push([...cur])
+    for (let i = start; i < spks.length; i++) pick(i + 1, [...cur, spks[i]], k)
+  }
+  for (const k of [1, 2, 3, 4]) pick(0, [], k)
+  for (const ch of ['clean', 'played']) {
+    for (const combo of combos) {
+      const set = shortTurns.filter((x) => x.ch === ch && combo.includes(x.spk))
+      let cursor = 0
+      const items: ClusterItem[] = set.map((x, i) => {
+        const durMs = Math.round(x.d * 1000)
+        const startMs = cursor
+        const endMs = cursor + durMs
+        cursor = endMs + 400
+        return { id: i, speaker: 1, v: x.v, durMs, startMs, endMs, locked: false }
+      })
+      let next = 1000
+      const r = regroup(items, { expected: AUTO_SPEAKERS, create: () => next++ })
+      const labels = set.map((_, i) => r.assign.get(i)!)
+      assert.equal(new Set(labels).size, combo.length, `${ch}（带时间线）${combo.join('+')}：判成 ${new Set(labels).size} 人`)
+      assert.ok(accuracy(set.map((x) => combo.indexOf(x.spk)), labels) / set.length >= 0.9, `${ch}（带时间线）${combo.join('+')}：归属准确率不到 90%`)
+    }
+  }
+
+  // 长会议（主讲 70 句，熟人只说 3 句 < 5%）：有已知声纹先验时不被 MINOR_SHARE 吞并
+  const rawA = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[1])
+  const manyA = Array.from({ length: 70 }, (_, i) => rawA[i % rawA.length])
+  const rawB = shortTurns.filter((x) => x.ch === 'clean' && x.spk === spks[0])
+  const printB = extractVoiceprint(rawB.slice(3).map((x) => ({ v: x.v, durMs: 3000 })))!
+  const longSet = [...manyA, ...rawB.slice(0, 3)]
+  let next = 200
+  const rLong = regroup(
+    longSet.map((x, i) => ({ id: i, speaker: 1, v: x.v, durMs: x.d * 1000, locked: false })),
+    { expected: AUTO_SPEAKERS, knownPrints: [{ id: 9, prototypes: [printB] }], create: () => next++ }
+  )
+  assert.equal(new Set(rLong.assign.values()).size, 2, '长会议里说了 3 句的已知声纹熟人不被吞并')
 })

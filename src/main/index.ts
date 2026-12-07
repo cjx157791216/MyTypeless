@@ -665,6 +665,7 @@ function registerIpc(): void {
   })
   ipcMain.handle(IPC.meetingRenameSpeaker, (_e, id: string, speakerId: number, name: string, remember: boolean) => meeting.renameSpeaker(id, speakerId, name, remember))
   ipcMain.handle(IPC.meetingAssignSegment, (_e, id: string, segmentId: number, speakerId: number | 'new') => meeting.assignSegment(id, segmentId, speakerId))
+  ipcMain.handle(IPC.meetingDeleteSegments, (_e, id: string, segmentIds: number[]) => meeting.deleteSegments(id, segmentIds))
   ipcMain.handle(IPC.meetingMergeSpeakers, (_e, id: string, from: number, into: number) => meeting.mergeSpeakers(id, from, into))
   ipcMain.handle(IPC.meetingSaveMinutes, (_e, id: string, markdown: string) => {
     meetingStore.updateMeeting(id, { minutes: markdown, minutesError: null })
